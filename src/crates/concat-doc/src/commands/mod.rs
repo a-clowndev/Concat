@@ -405,6 +405,17 @@ pub enum Command {
         /// On a named lane, make room.
         ripple: bool,
     },
+    /// Append exact source windows in a single undoable edit.
+    AddMomentRanges {
+        /// The video file.
+        media: MediaId,
+        /// The destination lane.
+        lane: LaneId,
+        /// Timeline start.
+        start: Tick,
+        /// Source start and duration of each selected moment.
+        ranges: Vec<(Tick, TickLen)>,
+    },
     /// `addTextClip`: a title, named after its first line.
     AddTextClip {
         /// Where.
@@ -959,7 +970,7 @@ impl Command {
                 _ => "Edit",
             },
             Command::AddClip { .. } | Command::AddClipAtFirstFree { .. } => "Add clip",
-            Command::AddClipsInSequence { .. } => "Add clips",
+            Command::AddClipsInSequence { .. } | Command::AddMomentRanges { .. } => "Add clips",
             Command::AddTextClip { .. } => "Add title",
             Command::AddShapeClip { .. } => "Add shape",
             Command::AddLayerClip { .. } => "Add layer",
@@ -1240,6 +1251,9 @@ impl Ed<'_> {
                 lane,
                 ripple,
             } => self.add_clips_in_sequence(media, *start, *lane, *ripple),
+            C::AddMomentRanges { media, lane, start, ranges } => {
+                self.add_moment_ranges(*media, *lane, *start, ranges)
+            }
             C::AddTextClip {
                 start,
                 len,

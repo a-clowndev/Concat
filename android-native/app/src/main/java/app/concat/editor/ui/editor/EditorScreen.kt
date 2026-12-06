@@ -109,7 +109,7 @@ import kotlinx.coroutines.delay
 private enum class Menu { Root, Audio, Text }
 
 /** A tool's options, open above the toolbar. */
-private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, Stickers, Cover, Fancam }
+private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, Stickers, Cover, Fancam, AutoClip }
 
 /** The panels that belong to the selected clip, closed when it is let go. */
 private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters, Panel.Fancam)
@@ -135,6 +135,10 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     val captions: CaptionsViewModel = viewModel(
         key = "$path#$session#captions",
         factory = viewModelFactory { initializer { CaptionsViewModel(application, path) } },
+    )
+    val autoClip: AutoClipViewModel = viewModel(
+        key = "$path#$session#auto-clip",
+        factory = viewModelFactory { initializer { AutoClipViewModel(application, path) } },
     )
     val speech: SpeechViewModel = viewModel(
         key = "$path#$session#speech",
@@ -393,6 +397,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 )
                                 Panel.Stickers -> StickersPanel(ui.stickers, { card -> model.addSticker(card, stickerName(application, card)) }, close)
                                 Panel.Captions -> CaptionsSheet(captions, model, preferClip = selected?.id, onDismiss = close)
+                                Panel.AutoClip -> AutoClipAddon(autoClip, model, selected?.id, close)
                                 Panel.Fancam -> if (view != null && selected != null) androidx.compose.runtime.key(selected.id) {
                                     FancamAddon(model, view, selected, ui.position, close)
                                 }
@@ -649,6 +654,7 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
                     a.catalogue(Shelf.Effects, true)
                 },
                 Tool(ConcatIcons.Import, stringResource(R.string.common_media), onClick = a.addMedia),
+                Tool(ConcatIcons.Sparkle, "Auto Clip", active = panel == Panel.AutoClip, onClick = open(Panel.AutoClip)),
             )
             Menu.Audio -> listOf(
                 Tool(ConcatIcons.ChevronLeft, "") { a.setMenu(Menu.Root) },
@@ -715,6 +721,7 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
         if (selected.kind.hasSound) add(Tool(ConcatIcons.Rows, stringResource(R.string.captions_captions), active = panel == Panel.Captions, onClick = open(Panel.Captions)))
         if (picture && selected.trackId == mainTrackId) add(Tool(ConcatIcons.Transition, stringResource(R.string.clipInspector_transition), active = panel == Panel.Transitions, onClick = open(Panel.Transitions)))
         if (selected.kind == ClipKind.Video) add(Tool(ConcatIcons.Frame, "Fancam", active = panel == Panel.Fancam, onClick = open(Panel.Fancam)))
+        if (selected.kind == ClipKind.Video) add(Tool(ConcatIcons.Sparkle, "Auto Clip", active = panel == Panel.AutoClip, onClick = open(Panel.AutoClip)))
     }
 }
 

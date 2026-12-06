@@ -1903,6 +1903,12 @@ pub enum Command {
         #[serde(default)]
         ripple: bool,
     },
+    AddMomentRanges {
+        media_id: String,
+        track_id: String,
+        start: f64,
+        ranges: Vec<(f64, f64)>,
+    },
     AddTextClip {
         start: f64,
         #[serde(default)]
@@ -2698,6 +2704,20 @@ pub fn to_doc(model: &Model, command: &Command) -> Result<doc::Command, String> 
             start: floored(start, "start")?,
             lane: track_id.as_deref().map(id).transpose()?,
             ripple: *ripple,
+        },
+        W::AddMomentRanges {
+            media_id,
+            track_id,
+            start,
+            ranges,
+        } => D::AddMomentRanges {
+            media: id(media_id)?,
+            lane: id(track_id)?,
+            start: place(*start, "start")?,
+            ranges: ranges
+                .iter()
+                .map(|(source, span)| Ok((place(*source, "source start")?, length(*span, "duration")?)))
+                .collect::<Result<Vec<_>, String>>()?,
         },
         W::AddTextClip {
             start,

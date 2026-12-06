@@ -130,6 +130,13 @@ jobs:
           trap 'rm -rf "$tmp"' EXIT
           kotlinc android-native/app/src/main/java/app/concat/editor/ai/FancamTrack.kt android-native/tests/FancamTrackTest.kt -include-runtime -d "$tmp/tests.jar"
           java -cp "$tmp/tests.jar" app.concat.editor.ai.FancamTrackTestKt
+      - name: Auto Clip rank and source-window tests
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          kotlinc android-native/app/src/main/java/app/concat/editor/ui/editor/{MomentFinder,AutoClipRanges}.kt android-native/tests/{MomentFinderTest,AutoClipRangesTest}.kt -include-runtime -d "$tmp/tests.jar"
+          java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.MomentFinderTestKt
+          java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.AutoClipRangesTestKt
       - name: Read the version
         id: version
         run: |

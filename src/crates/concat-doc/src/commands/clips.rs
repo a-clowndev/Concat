@@ -130,6 +130,51 @@ impl Ed<'_> {
         Ok(())
     }
 
+    /// Append selected source windows as ordinary, independently editable clips.
+    pub(crate) fn add_moment_ranges(
+        &mut self,
+        media: MediaId,
+        lane: LaneId,
+        start: Tick,
+        ranges: &[(Tick, TickLen)],
+    ) -> Result<(), CommandError> {
+        if ranges.is_empty() || ranges.len() > 6 || start < Tick::ZERO {
+            return refuse("Choose one to six valid moments.");
+        }
+        if self.sequence_of(lane)? != self.showing()? {
+            return refuse("The destination timeline has changed.");
+        }
+        let file = self.media(media)?;
+        let Some(total) = file.length else {
+            return refuse("The source duration is unknown.");
+        };
+        if file.kind != MediaKind::Video {
+            return refuse("Choose a video source.");
+        }
+        let mut at = start;
+        for &(source, len) in ranges {
+            if source < Tick::ZERO || len < MIN_LEN || source + len > Tick::ZERO + total {
+                return refuse("A moment is outside its source.");
+            }
+            if !is_free(self.d, lane, at, len, &[]) {
+                return refuse("The destination lane is occupied.");
+            }
+            at += len;
+        }
+        at = start;
+        let mut made = Vec::with_capacity(ranges.len());
+        for &(source, len) in ranges {
+            let mut item = self.cut(media, lane, at)?;
+            item.offset = source;
+            item.len = len;
+            made.push(self.insert_item(item)?);
+            at += len;
+        }
+        self.out.created = made.first().map(|id| id.any());
+        self.out.selection = Some(made);
+        Ok(())
+    }
+
     /// `addTextClip`.
     pub(crate) fn add_title(
         &mut self,
