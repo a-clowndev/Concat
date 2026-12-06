@@ -9,7 +9,10 @@ import app.concat.editor.api.ClipKind
 import app.concat.editor.api.CaptionSegment
 import app.concat.editor.ui.editor.SpeechLine
 import app.concat.editor.ui.editor.TimedSpeechWord
-import app.concat.editor.ui.editor.captionWindow
+import app.concat.editor.ui.editor.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import org.json.JSONArray
 import app.concat.editor.export.ExportChoice
@@ -130,6 +133,48 @@ object Smoke {
                 check(restored.clip(bar)?.kind == ClipKind.Shape && restored.clip(overlay.id)?.muted == true)
                 check(app.api.get(path).clip(sourceClip.id) == original.clip(sourceClip.id)) { "Source changed." }
                 Log.i(TAG, "smoke: add-ons native source decode, separate range, B-roll, captions, progress shape, keyframes and reopen passed")
+                // Exercise the same headless native batch controller used by the persisted queue.
+                // Seed real-shaped timed ASR data, not an external AI model or credentials.
+                withContext(Dispatchers.Main) {
+                    val source = checkNotNull(AutoClipSource.capture(original, sourceClip.id))
+                    val candidate = MomentCandidate(.5, 1.5, "Tips penting", 90, "Original title")
+                    val timed = listOf(SpeechLine(.6, 1.3, "Tips penting",
+                        listOf(TimedSpeechWord(.6, .85, "Tips"), TimedSpeechWord(.9, 1.3, "penting"))))
+                    val opts = defaultClipOptions().copy(export = false, title = true, progress = true, hookZoom = true,
+                        autoEmoji = true, resolution = 720)
+                    val draft = MomentDraft("Corrected title", mapOf(CaptionEditKey(0, 0) to "Info"))
+                    val checkpoint = AutoClipReviewStore.forProject(app.filesDir, path)
+                    withContext(Dispatchers.IO) {
+                        checkpoint.save(AutoClipState(source = source, lines = timed, candidates = listOf(candidate),
+                            selected = setOf(candidate.id), drafts = mapOf(candidate.id to draft), jobOptions = opts))
+                    }
+                    val owner = "smoke-headless"
+                    check(app.analysis.begin(owner) {})
+                    val controller = AutoClipViewModel(app, path, owner)
+                    try {
+                        val loaded = withTimeout(30_000) { controller.state.first { !it.running } }
+                        check(loaded.drafts[candidate.id] == draft)
+                        controller.separateOutputs(null, listOf(candidate), false, opts.captions, opts.style, opts.placement,
+                            opts.title, opts.watermark, opts.zoom, optionsOverride = opts)
+                        val finished = withTimeout(60_000) { controller.state.first { !it.running } }
+                        check(finished.error == null) { finished.error.orEmpty() }
+                        check(finished.batch == null && finished.outputs.size == 1)
+                        val batchPath = finished.outputs.single().project
+                        val batchView = app.api.open(batchPath)
+                        try {
+                            check(batchView.clips.any { it.kind == ClipKind.Video && it.keys["scale"].orEmpty().size >= 2 })
+                            check(batchView.tracks.any { it.captions != null })
+                            check(batchView.clips.any { it.kind == ClipKind.Shape })
+                        } finally { app.api.close(batchPath, save = false) }
+                        check(app.api.get(path).clip(sourceClip.id) == sourceClip)
+                        controller.flushReview()
+                        check(withContext(Dispatchers.IO) { checkpoint.load().outputs.size } == 1)
+                        Log.i(TAG, "smoke: headless AI Clip batch, saved word correction, native keyframes and durable receipt passed")
+                    } finally {
+                        if (!controller.state.value.running) controller.releaseQueueController()
+                        app.analysis.finish(owner)
+                    }
+                }
                 app.exports.start(target, outputName, 1080, 1920, ExportChoice(720, null, ExportQuality.Smaller)).getOrThrow()
                 when (val end = app.exports.state.first { it is ExportState.Done || it is ExportState.Failed }) {
                     is ExportState.Done -> Log.i(TAG, "smoke: export finished: ${end.file} (${end.file.length()} bytes)")

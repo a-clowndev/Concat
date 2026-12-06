@@ -273,7 +273,8 @@ fun ProjectsScreen(
     var renaming by remember { mutableStateOf<ProjectInfo?>(null) }
     var deleting by remember { mutableStateOf<ProjectInfo?>(null) }
     LaunchedEffect(Unit) { model.reload() }
-    LaunchedEffect(sharedLink) { if (sharedLink != null) creating = "url" }
+    var shareChoice by remember { mutableStateOf(false) }
+    LaunchedEffect(sharedLink) { if (sharedLink != null) shareChoice = true }
     val shown = ui.projects.filter { query.isBlank() || it.info.name.contains(query.trim(), ignoreCase = true) }
 
     LazyVerticalGrid(
@@ -352,6 +353,10 @@ fun ProjectsScreen(
         }
     }
 
+    if (shareChoice && sharedLink != null) AlertDialog(onDismissRequest = { shareChoice = false; onShareDismissed() },
+        title = { Text("Shared video link") }, text = { Text("Choose the original editor import or configure an AI Clip job.") },
+        confirmButton = { TextButton(onClick = { shareChoice = false; onQueue() }) { Text("AI Clip queue") } },
+        dismissButton = { TextButton(onClick = { shareChoice = false; creating = "url" }) { Text("Import into editor") } })
     if (queueWarning) AlertDialog(onDismissRequest = { queueWarning = false }, text = { Text("This project is owned by the AI Clip queue. Pause its job first.") }, confirmButton = { TextButton(onClick = { queueWarning = false; onQueue() }) { Text("Open queue") } })
     creating?.let { tool ->
         NewProjectDialog(

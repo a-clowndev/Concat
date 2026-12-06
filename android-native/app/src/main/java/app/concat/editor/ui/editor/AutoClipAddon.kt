@@ -966,7 +966,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
     var transcriptPlan by remember(state.transcriptPlanJson) { mutableStateOf(state.transcriptPlanJson.takeIf { it.isNotBlank() }?.let { AiPlan.fromJson(it) } ?: defaultTranscript) }
     var momentPlan by remember(state.momentPlanJson) { mutableStateOf(state.momentPlanJson.takeIf { it.isNotBlank() }?.let { AiPlan.fromJson(it) } ?: defaultMoment) }
     LaunchedEffect(Unit) { store.refresh() }
-    DisposableEffect(editor) { onDispose { editor.stopMomentPreview(); model.persistReview() } }
+    DisposableEffect(editor) { onDispose { editor.stopMomentPreview() } }
     LaunchedEffect(clips, preferred, source) {
         clipId = source?.clip ?: preferred?.takeIf { id -> clips.any { it.id == id } }
             ?: clipId?.takeIf { id -> clips.any { it.id == id } } ?: clips.firstOrNull()?.id

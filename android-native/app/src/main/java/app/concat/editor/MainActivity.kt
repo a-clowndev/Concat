@@ -31,6 +31,7 @@ import kotlinx.coroutines.launch
 
 /** Three screens: the projects, the editor on one of them, and settings. */
 class MainActivity : ComponentActivity() {
+    private var incomingQueue by mutableStateOf(false)
     private var incomingLink by mutableStateOf<String?>(null)
 
     private fun acceptShare(intent: Intent?) {
@@ -45,6 +46,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         acceptShare(intent)
+        incomingQueue = intent.getBooleanExtra("aiClipQueue", false)
     }
     override fun attachBaseContext(newBase: Context) = super.attachBaseContext(AppLanguage.wrap(newBase))
 
@@ -55,7 +57,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) acceptShare(intent)
+        if (savedInstanceState == null) { acceptShare(intent); incomingQueue = intent.getBooleanExtra("aiClipQueue", false) }
         // For a run driven over adb: --es open <project folder> [--es tool captions|speech]
         val opening = intent.getStringExtra("open")
         val openingTool = intent.getStringExtra("tool")
@@ -86,6 +88,7 @@ class MainActivity : ComponentActivity() {
                 var settings by rememberSaveable { mutableStateOf(false) }
                 var queue by rememberSaveable { mutableStateOf(false) }
                 val path = open
+                androidx.compose.runtime.LaunchedEffect(incomingQueue, path) { if (incomingQueue && path == null) { settings = false; queue = true; incomingQueue = false } }
                 if (path == null && settings) {
                     SettingsScreen(onBack = { settings = false })
                 } else if (path == null && queue) {

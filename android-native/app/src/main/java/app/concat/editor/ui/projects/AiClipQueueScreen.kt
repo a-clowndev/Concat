@@ -257,6 +257,8 @@ private fun ClipResultsLibrary(jobs: List<ClipQueueJob>, onOpen: (String, String
     val context = LocalContext.current
     val app = context.applicationContext.concat
     var outputs by remember { mutableStateOf(emptyList<MomentOutput>()) }
+    var deleteExport by remember { mutableStateOf<MomentOutput?>(null) }
+    var removed by remember { mutableStateOf(emptySet<String>()) }
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(jobs.map { it.id to it.status }) {
         val paths = (jobs.filter { it.status != ClipJobStatus.RUNNING }.map { it.project } + runCatching { app.api.listProjects().map { it.path } }.getOrDefault(emptyList()))
@@ -266,6 +268,17 @@ private fun ClipResultsLibrary(jobs: List<ClipQueueJob>, onOpen: (String, String
                 .distinctBy { it.project }.asReversed()
         }
     }
+    deleteExport?.let { output -> AlertDialog(onDismissRequest = { deleteExport = null },
+        title = { Text("Delete published video?") }, text = { Text("Only the exported MP4 is removed. Its editable project and source stay available.") },
+        confirmButton = { TextButton(onClick = {
+            deleteExport = null
+            val uri = Uri.parse(output.published)
+            runCatching {
+                require(uri.scheme == "content" && uri.authority == "media")
+                check(context.contentResolver.delete(uri, null, null) == 1) { "Video not found." }
+            }.onSuccess { removed = removed + output.published }.onFailure { error = "Could not delete this video. Use Android's gallery to manage it." }
+        }) { Text("Delete export", color = ConcatColors.warn) } },
+        dismissButton = { TextButton(onClick = { deleteExport = null }) { Text("Cancel") } }) }
     LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
         error?.let { item { Text(it, color = ConcatColors.warn) } }
         if (outputs.isEmpty()) item { Text("No separate clips yet.", color = ConcatColors.fgMuted) }
@@ -274,15 +287,16 @@ private fun ClipResultsLibrary(jobs: List<ClipQueueJob>, onOpen: (String, String
                 Text(File(output.project).name, style = ConcatType.heading)
                 Text("%.1f seconds".format(output.duration), color = ConcatColors.fgMuted)
                 if (output.note.isNotBlank()) Text(output.note, color = ConcatColors.warn)
-                Row {
+                Row(Modifier.horizontalScroll(rememberScrollState())) {
                     TextButton(enabled = File(output.project).isDirectory, onClick = { onOpen(output.project, null) }) { Text("Open project") }
-                    if (output.published.isNotBlank()) {
+                    if (output.published.isNotBlank() && output.published !in removed) {
                         val uri = Uri.parse(output.published)
                         TextButton(onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
                             .onFailure { error = "Published file unavailable." } }) { Text("Play") }
                         TextButton(onClick = { runCatching { context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("video/mp4")
                             .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share clip")) }
                             .onFailure { error = "Could not share file." } }) { Text("Share") }
+                        TextButton(onClick = { deleteExport = output }) { Text("Delete MP4") }
                     }
                 }
             }

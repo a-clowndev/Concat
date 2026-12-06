@@ -142,7 +142,15 @@ jobs:
         run: |
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          curl --fail --silent --show-error --location --retry 3 https://repo.maven.apache.org/maven2/org/json/json/20250517/json-20250517.jar -o "$tmp/json.jar"
+          # Maven Central may throttle concurrent ARM/x86 runners. Every mirror must
+          # supply the very same pinned jar; the checksum below is mandatory.
+          for base in https://repo.maven.apache.org/maven2 https://repo1.maven.org/maven2 https://maven-central.storage-download.googleapis.com/maven2; do
+            if curl --fail --silent --show-error --location --retry 2 --retry-delay 3 --connect-timeout 15 --max-time 60 "$base/org/json/json/20250517/json-20250517.jar" -o "$tmp/json.jar" &&
+               echo "3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796  $tmp/json.jar" | sha256sum -c -; then
+              break
+            fi
+            rm -f "$tmp/json.jar"
+          done
           echo "3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796  $tmp/json.jar" | sha256sum -c -
           kotlin_lib="$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib"
           cp="$tmp/json.jar:$kotlin_lib/kotlinx-coroutines-core-jvm.jar"

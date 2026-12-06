@@ -208,7 +208,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
         val analysis = autoClip.state.value
         if (analysis.running && analysis.stage != "Loading review") panel = Panel.AutoClip
         else closeScope.launch {
-            if (analysis.source != null) autoClip.flushReview()
+            try { if (analysis.source != null) autoClip.flushReview() } catch (_: Exception) { return@launch }
             model.close(onClosed)
         }
     }

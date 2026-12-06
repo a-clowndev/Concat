@@ -63,7 +63,7 @@ class AnalysisService : Service() {
 
     private fun notification(value: AnalysisProgress?): Notification {
         val open = PendingIntent.getActivity(this, 30,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra("aiClipQueue", value?.owner?.startsWith("queue-") == true),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val cancel = PendingIntent.getService(this, 31,
             Intent(this, AnalysisService::class.java).setAction(CANCEL),
