@@ -302,6 +302,9 @@ jobs:
           } 2>&1 | tee src/build.log
           ls -l "$APK"
 
+      - name: Verify bundled catalogue previews
+        run: python3 scripts/ci/check-android-catalogue-cards.py --apk "$APK"
+
       # A release's APK is signed over again with the repository's key, so
       # it installs over the build before it. Only a release asks (`sign`);
       # the key and its password reach this one step, the password through

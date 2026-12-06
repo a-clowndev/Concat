@@ -67,6 +67,7 @@ import app.concat.editor.api.PackageInfo
 import app.concat.editor.api.ParamInfo
 import app.concat.editor.concat
 import app.concat.editor.ui.Palette
+import app.concat.editor.ui.theme.ConcatColors
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -194,17 +195,16 @@ fun CatalogueSheet(shelf: Shelf, catalogue: CatalogueViewModel, editor: EditorVi
 
 @Composable
 private fun PackageTile(pkg: PackageInfo, enabled: Boolean, onClick: () -> Unit) {
-    val hue = (pkg.id.hashCode() and 0xff) * 360f / 256f
     Column(
         Modifier.clip(RoundedCornerShape(10.dp)).clickable(enabled = enabled, onClick = onClick).padding(4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(10.dp))
-                .background(Color.hsv(hue, 0.45f, if (enabled) 0.55f else 0.3f)),
+                .background(ConcatColors.launchRaised),
             contentAlignment = Alignment.Center,
         ) {
-            Text(pkg.name.take(2), color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            PackageArtwork(pkg)
         }
         Spacer(Modifier.height(4.dp))
         Text(pkg.name, color = Palette.text, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)

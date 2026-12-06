@@ -39,7 +39,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -276,7 +275,7 @@ fun PackagePanel(
                 item(key = "none") {
                     PackageTileSmall(
                         name = stringResource(R.string.phoneCommon_none),
-                        tint = null,
+                        pkg = null,
                         selected = links.isEmpty(),
                         enabled = clip != null && links.isNotEmpty(),
                     ) {
@@ -287,7 +286,7 @@ fun PackagePanel(
             items(offered, key = { it.id }) { pkg ->
                 PackageTileSmall(
                     name = pkg.name,
-                    tint = tileColour(pkg),
+                    pkg = pkg,
                     selected = pkg.id in applied,
                     enabled = clip != null || shelf == Shelf.Transitions,
                 ) { editor.applyPackage(pkg.kind, pkg.id, pkg.name) }
@@ -332,24 +331,23 @@ private fun LinkStrength(
     }
 }
 
-/** A flat tile until the engine draws each package on the clip's own frame (#914). */
-@Suppress("UNUSED_PARAMETER")
-private fun tileColour(pkg: PackageInfo): Brush = SolidColor(ConcatColors.launchRaised)
-
 @Composable
-private fun PackageTileSmall(name: String, tint: Brush?, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+private fun PackageTileSmall(name: String, pkg: PackageInfo?, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
     Column(Modifier.width(64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         val shape = RoundedCornerShape(Radii.md)
         Box(
             Modifier.size(64.dp).clip(shape)
-                .then(if (tint != null) Modifier.background(tint) else Modifier.background(ConcatColors.raised))
+                .background(ConcatColors.raised)
                 .border(if (selected) 2.dp else 0.dp, if (selected) ConcatColors.accent else Color.Transparent, shape)
                 .clickable(enabled = enabled, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
-            if (tint == null) {
+            if (pkg == null) {
                 ConcatIcon(ConcatIcons.EyeOff, tint = ConcatColors.fgMuted, size = 22.dp)
-            } else if (selected) {
+            } else {
+                PackageArtwork(pkg)
+            }
+            if (pkg != null && selected) {
                 Box(Modifier.size(22.dp).clip(CircleShape).background(ConcatColors.accent), contentAlignment = Alignment.Center) {
                     ConcatIcon(ConcatIcons.Check, tint = ConcatColors.onAccent, size = 14.dp)
                 }

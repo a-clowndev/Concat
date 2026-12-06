@@ -174,3 +174,50 @@ Remaining F001–F019 work is tracked in section 6. Continue on this branch and 
 - Added Tiny/Base/Small multilingual Q5_1 models to the authoritative native registry, retaining full models. Official SHA256 pinned at ggerganov/whisper.cpp revision c521a4b02f422512d734391fdf08bb08c0862f68; sizes 32,152,673 / 59,707,625 / 190,085,487 bytes. Unlike copying the previous app's private files or engine, these are ordinary checked downloads through Concat's own model store.
 - The existing native ModelPicker and shared transfer status now show size, percent, bytes, ready/unpacking and errors in all three entry points. Language appears before model choice; "Bahasa Indonesia" always appears in the list; Indonesian phone locale starts with id. Auto and non-English require multilingual; English-only remains usable by explicitly choosing English. Remote adapters preserve Auto/ID/EN; local supports the original additional language choices. Local fallback requires a compatible installed model at start.
 - Local focused selection tests: 12 passed. Locale inventory check returned 0 (other locales use English fallback for the endonym). Native registry assertions added to both Android emulator smoke runs. Actual new model download and Indonesian ASR accuracy on ARM64 still need device verification.
+
+## Android preview catalogue audit — 2026-12-07 (Jakarta)
+
+Baseline evidence: the Android `PackageTileSmall` used a single flat brush
+(upstream #914); `PackageTile` in All used initials. Neither consumed the
+existing renderer cards. The upstream desktop embeds the JPEGs via its build
+script. The Android screenshot with no selected clip is not a rendering
+failure: applying effects must still require a clip (except transitions).
+
+| Surface | Source finding | Candidate change / disposition |
+|---|---|---|
+| Effects (47 visual packages) | 47 bundled 360×360 JPEGs, not displayed on Android | Original card images in both shelf and All |
+| Filters (57) | Same missing artwork connection | Same |
+| Transitions (28) | Same missing artwork connection | Same, still frame of a real transition |
+| Audio effects (25) | No renderer cards by design | Waveform glyph, not a misleading video sample |
+| Template gallery and caption style cards | Already consume real posters/style frames; absent art was an empty box | Honest fallback icon only when art is unavailable |
+| AI Clip review moment thumbnails | API 26 always returned null despite minSdk 26; a recycled state could briefly show another moment | API 26 unscaled-frame fallback with bounded output and keyed state; icon on failure |
+| Stickers | All 15 engine shape IDs have corresponding drawn paths | No change |
+| Projects, timeline, AI Clip output, cover | Existing file/frame/peak paths and fallback behavior | Not diagnosed as missing-asset bugs; actual device behavior unverified |
+| Mask and animation choices | Text chips rather than thumbnails | UX enhancement, not a broken artwork binding |
+| Title/text presets | Desktop has 45 text preset files; Android text panel is a manual style editor | Separate feature/parity work, not patched in thumbnail scope |
+| Live preview on user's source | Bundled artwork is a representative still, not a preview of the currently selected source frame | Dynamic/animated preview is separate engine work; not simulated |
+
+Packaging uses the original shared cards directory, no copies or new
+dependencies. Cards load incrementally on the IO dispatcher with an 8 MiB
+decoded bitmap cache. Unknown visual packages and audio get type icons;
+the catalogue's application callbacks, project data, effect parameters and
+export path are unchanged. The mobile workflow verifies every original card
+inside the actual APK, byte-for-byte, on both ABIs before publication.
+
+Local evidence: all 132 original JPEGs decoded successfully (360×360);
+manifest inventory matched 47 effects, 57 filters, 28 transitions; packaging
+validator accepted a complete ZIP fixture and rejected missing, altered and
+duplicate asset fixtures. Those ZIP fixtures are not built APKs. Local Gradle
+compilation could not start because the wrapper distribution download failed
+with Network is unreachable. Actual APK assembly and runtime must therefore
+be verified separately by CI/device.
+
+Physical/emulator acceptance checks: offline open an empty project and browse
+Effects, Filters, Transitions and All; images are visible but non-transition
+apply actions remain disabled without a clip. Import/select a video; apply
+and remove effects, filter and transition as before; verify selected border,
+undo/redo and rendered output. Scroll the catalogue repeatedly, switch
+categories, select audio (waveform icons), reopen a project and check template,
+caption and AI Clip review thumbnails. Check API 26 if available; a missing
+media source must show an icon rather than a stale frame. Do not infer
+real-device or engine-rendering success from the asset validator alone.

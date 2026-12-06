@@ -49,6 +49,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import app.concat.editor.concat
+import app.concat.editor.ui.components.ConcatIcon
+import app.concat.editor.ui.icons.ConcatIcons
 import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.theme.ConcatType
 import kotlinx.coroutines.CancellationException
@@ -381,24 +383,44 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
 
 @Composable
 private fun ReviewThumbnail(file: File?, at: Double) {
-    val thumbnail by produceState<Bitmap?>(null, file, at) {
-        value = if (file == null) null else withContext(Dispatchers.IO) {
-            runCatching {
-                val retriever = MediaMetadataRetriever()
-                try {
-                    retriever.setDataSource(file.absolutePath)
-                    if (Build.VERSION.SDK_INT >= 27) retriever.getScaledFrameAtTime((at * 1e6).toLong(),
-                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 100)
-                    else null
-                } finally { retriever.release() }
-            }.getOrNull()
+    // A reused review tile must not retain the previous candidate's frame.
+    key(file, at) {
+        val thumbnail by produceState<Bitmap?>(null, file, at) {
+            value = if (file == null) null else withContext(Dispatchers.IO) {
+                runCatching {
+                    val retriever = MediaMetadataRetriever()
+                    try {
+                        retriever.setDataSource(file.absolutePath)
+                        val micros = (at * 1e6).toLong()
+                        if (Build.VERSION.SDK_INT >= 27) {
+                            retriever.getScaledFrameAtTime(micros, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 100)
+                        } else {
+                            // API 26 is supported by the app but has no scaled-frame API.
+                            retriever.getFrameAtTime(micros, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { original ->
+                                val scale = minOf(1f, 160f / original.width, 100f / original.height)
+                                val scaled = Bitmap.createScaledBitmap(original,
+                                    (original.width * scale).toInt().coerceAtLeast(1),
+                                    (original.height * scale).toInt().coerceAtLeast(1), true)
+                                if (scaled !== original) original.recycle()
+                                scaled
+                            }
+                        }
+                    } finally { retriever.release() }
+                }.getOrNull()
+            }
+        }
+        Box(Modifier.size(72.dp, 54.dp).background(ConcatColors.well, RoundedCornerShape(6.dp)),
+            contentAlignment = Alignment.Center) {
+            val frame = thumbnail
+            if (frame != null) {
+                Image(frame.asImageBitmap(), "Source thumbnail", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            } else {
+                ConcatIcon(ConcatIcons.Film, tint = ConcatColors.fgMuted, size = 22.dp)
+            }
         }
     }
-    Box(Modifier.size(72.dp, 54.dp).background(ConcatColors.well, RoundedCornerShape(6.dp)),
-        contentAlignment = Alignment.Center) {
-        thumbnail?.let { Image(it.asImageBitmap(), "Source thumbnail", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
-    }
 }
+
 
 
 @Composable

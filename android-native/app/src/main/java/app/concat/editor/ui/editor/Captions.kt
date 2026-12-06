@@ -75,7 +75,9 @@ import app.concat.editor.concat
 import app.concat.editor.models.chooseAutoClipModel
 import app.concat.editor.models.supportsAutoClipLanguage
 import app.concat.editor.ui.Palette
+import app.concat.editor.ui.components.ConcatIcon
 import app.concat.editor.ui.components.ToolPanel
+import app.concat.editor.ui.icons.ConcatIcons
 import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.timecode
 import kotlinx.coroutines.CancellationException
@@ -419,11 +421,15 @@ private fun CaptionCardPicture(style: CaptionStyleCard, playing: Boolean, modifi
     val now = frames.getOrNull(step)?.takeIf { playing }
     val base = now?.first ?: still
     Box(modifier.background(ConcatColors.launchRaised)) {
-        if (base != null) {
-            Image(base, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
-        }
         val word = now?.second
         val focus = now?.third
+        if (base != null) {
+            Image(base, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)
+        } else if (word == null || focus?.size != 4) {
+            // A missing engine preview is not a preview of the default caption style.
+            ConcatIcon(ConcatIcons.TextMark, modifier = Modifier.align(Alignment.Center),
+                tint = ConcatColors.fgMuted, size = 26.dp)
+        }
         if (word != null && focus != null && focus.size == 4) {
             val p = progress.value
             val motion = style.motion

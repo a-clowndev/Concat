@@ -50,6 +50,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import app.concat.editor.R
 import app.concat.editor.api.TemplateCard
 import app.concat.editor.concat
+import app.concat.editor.ui.components.ConcatIcon
+import app.concat.editor.ui.icons.ConcatIcons
 import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.theme.ConcatType
 import app.concat.editor.ui.theme.Spacing
@@ -199,7 +201,10 @@ private fun TemplateTile(template: TemplateCard, enabled: Boolean, onUse: () -> 
         if (poster != null) {
             Image(poster, contentDescription = null, modifier = frame, contentScale = ContentScale.Crop)
         } else {
-            Box(frame.background(ConcatColors.launchRaised), contentAlignment = Alignment.Center) {}
+            // Templates may legitimately have no poster; don't imply a render is pending.
+            Box(frame.background(ConcatColors.launchRaised), contentAlignment = Alignment.Center) {
+                ConcatIcon(ConcatIcons.Film, tint = ConcatColors.fgMuted, size = 32.dp)
+            }
         }
         Text(template.name, style = ConcatType.label, color = ConcatColors.fg, maxLines = 1, modifier = Modifier.padding(top = 6.dp))
         Text(

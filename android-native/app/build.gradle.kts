@@ -73,6 +73,8 @@ android {
     sourceSets {
         getByName("main") {
             if (hasEngineBindings) java.srcDir("src/native/java")
+            // Same rendered package cards as desktop, without copying or regenerating them.
+            assets.srcDir(rootProject.file("../src/crates/concat/cards"))
         }
     }
 
