@@ -36,6 +36,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -70,6 +72,8 @@ import app.concat.editor.api.JobTracker
 import app.concat.editor.api.errorMessage
 import app.concat.editor.api.wasCancelled
 import app.concat.editor.concat
+import app.concat.editor.models.chooseAutoClipModel
+import app.concat.editor.models.supportsAutoClipLanguage
 import app.concat.editor.ui.Palette
 import app.concat.editor.ui.components.ToolPanel
 import app.concat.editor.ui.theme.ConcatColors
@@ -84,7 +88,7 @@ import org.json.JSONObject
 
 /** The languages offered; null is "find it by ear". */
 val CAPTION_LANGUAGES: List<Pair<String?, Int>> = listOf(
-    null to R.string.common_auto, "en" to R.string.phoneCaptions_english, "es" to R.string.speech_spanish, "fr" to R.string.speech_french,
+    null to R.string.common_auto, "id" to R.string.phoneCaptions_indonesian, "en" to R.string.phoneCaptions_english, "es" to R.string.speech_spanish, "fr" to R.string.speech_french,
     "de" to R.string.phoneCaptions_german, "pt" to R.string.speech_portuguese, "it" to R.string.speech_italian, "nl" to R.string.phoneCaptions_dutch,
     "ar" to R.string.phoneCaptions_arabic, "hi" to R.string.speech_hindi, "ur" to R.string.phoneCaptions_urdu, "tr" to R.string.phoneCaptions_turkish,
     "ru" to R.string.phoneCaptions_russian, "ja" to R.string.speech_japanese, "ko" to R.string.phoneCaptions_korean, "zh" to R.string.speech_chinese,
@@ -136,7 +140,9 @@ data class CaptionsUi(
  */
 class CaptionsViewModel(application: Application, private val path: String) : AndroidViewModel(application) {
     private val api = application.concat.api
-    private val _ui = MutableStateFlow(CaptionsUi())
+    private val _ui = MutableStateFlow(CaptionsUi(
+        language = application.resources.configuration.locales[0].language.takeIf { it == "id" }
+    ))
     val ui: StateFlow<CaptionsUi> = _ui
     private val tracker = JobTracker("captions", ::handle)
 
@@ -173,7 +179,7 @@ class CaptionsViewModel(application: Application, private val path: String) : An
     private fun t(@StringRes id: Int): String = getApplication<Application>().getString(id)
 
     fun chooseClip(id: String) = _ui.update { if (it.step == CaptionsStep.Setup) it.copy(clipId = id) else it }
-    fun chooseModel(id: String) = _ui.update { it.copy(model = id) }
+    fun chooseModel(id: String?) = _ui.update { it.copy(model = id) }
     fun chooseLanguage(code: String?) = _ui.update { it.copy(language = code) }
     fun chooseLayout(value: String) = _ui.update { it.copy(layout = value) }
     fun chooseStyle(value: String) = _ui.update { it.copy(style = value) }
@@ -254,10 +260,12 @@ fun CaptionsSheet(captions: CaptionsViewModel, editor: EditorViewModel, preferCl
         val wanted = preferClip?.takeIf { id -> sound.any { it.id == id } } ?: ui.clipId?.takeIf { id -> sound.any { it.id == id } }
         (wanted ?: sound.firstOrNull()?.id)?.let(captions::chooseClip)
     }
-    LaunchedEffect(models.info.transcribers) {
-        if (ui.model == null || models.info.transcribers.none { it.id == ui.model && it.downloaded }) {
-            models.info.transcribers.firstOrNull { it.downloaded }?.let { captions.chooseModel(it.id) }
-        }
+    LaunchedEffect(models.info.transcribers, ui.language) {
+        captions.chooseModel(chooseAutoClipModel(models.info.transcribers, ui.model, ui.language))
+    }
+    models.error?.let { message ->
+        AlertDialog(onDismissRequest = store::dismissError, text = { Text(message) },
+            confirmButton = { TextButton(onClick = store::dismissError) { Text(stringResource(R.string.phoneCommon_ok)) } })
     }
 
     ToolPanel(stringResource(R.string.mediaPane_autoCaptions), onClose = onDismiss, scroll = false, padding = androidx.compose.foundation.layout.PaddingValues(0.dp)) {
@@ -280,14 +288,13 @@ fun CaptionsSheet(captions: CaptionsViewModel, editor: EditorViewModel, preferCl
                             stringResource(R.string.phoneCaptions_clipAt, clip.name.ifBlank { clip.kind.name }.take(18), timecode(clip.start, view?.fps ?: 30.0))
                         }, captions::chooseClip)
                     }
+                    SectionLabel(stringResource(R.string.common_language))
+                    SpeechLanguagePicker(CAPTION_LANGUAGES, ui.language, onSelect = captions::chooseLanguage)
                     SectionLabel(stringResource(R.string.phoneCaptions_speechModel))
-                    ModelPicker(models.info.transcribers, ui.model, models.downloads, { captions.chooseModel(it.id) }, store::download)
-                    val englishOnly = models.info.transcribers.firstOrNull { it.id == ui.model }?.englishOnly == true
-                    if (!englishOnly) {
-                        SectionLabel(stringResource(R.string.common_language))
-                        ChoiceChips(CAPTION_LANGUAGES, CAPTION_LANGUAGES.first { it.first == ui.language }, { stringResource(it.second) }) {
-                            captions.chooseLanguage(it.first)
-                        }
+                    ModelPicker(models.info.transcribers, ui.model, models.downloads, { captions.chooseModel(it.id) }, store::download,
+                        canSelect = { it.supportsAutoClipLanguage(ui.language) })
+                    if (ui.language != "en" && models.info.transcribers.none { it.downloaded && it.supportsAutoClipLanguage(ui.language) }) {
+                        Text("Auto or Bahasa Indonesia needs a multilingual model. Select English to use an English-only model.", color = ConcatColors.fgMuted)
                     }
                     SectionLabel(stringResource(R.string.textPanel_style))
                     CaptionStyleCards(ui.styles, ui.style, captions::chooseStyle)
@@ -295,7 +302,7 @@ fun CaptionsSheet(captions: CaptionsViewModel, editor: EditorViewModel, preferCl
                     ChoiceChips(CAPTION_LAYOUTS, CAPTION_LAYOUTS.first { it.first == ui.layout }, { stringResource(it.second) }) { captions.chooseLayout(it.first) }
                     Button(
                         onClick = captions::transcribe,
-                        enabled = ui.clipId != null && models.info.transcribers.any { it.id == ui.model && it.downloaded },
+                        enabled = ui.clipId != null && models.info.transcribers.any { it.id == ui.model && it.downloaded && it.supportsAutoClipLanguage(ui.language) },
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text(stringResource(R.string.phoneCaptions_transcribe)) }
                     OutlinedButton(

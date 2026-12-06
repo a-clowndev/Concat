@@ -58,6 +58,12 @@ object Smoke {
                 }).out.trim()
                 check(Regex("""[0-9]{4}\.[0-9]{2}\.[0-9]{2}.*""").matches(version)) { "Bundled media resolver failed." }
                 Log.i(TAG, "smoke: bundled offline media resolver ready ($version)")
+                val transcribers = app.api.models().transcribers
+                mapOf("tiny-q5_1" to 32152673L, "base-q5_1" to 59707625L, "small-q5_1" to 190085487L).forEach { (id, size) ->
+                    check(transcribers.any { it.id == id && !it.englishOnly && it.sizeBytes == size }) { "Missing multilingual Q5_1 speech model: $id" }
+                }
+                check(transcribers.any { it.id == "tiny.en" && it.englishOnly })
+                Log.i(TAG, "smoke: shared native multilingual Q5_1 model registry passed")
                 Log.i(TAG, "smoke: exporting ${clip.absolutePath}")
                 File(app.projectsDir, "smoke").deleteRecursively()
                 val path = app.api.createProject(app.projectsDir.absolutePath, "smoke", 1080, 1920, 30)

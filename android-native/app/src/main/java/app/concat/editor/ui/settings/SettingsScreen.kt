@@ -30,7 +30,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -59,6 +58,8 @@ import app.concat.editor.concat
 import app.concat.editor.models.sizeLabel
 import app.concat.editor.ui.Palette
 import app.concat.editor.ui.editor.ModelFacts
+import app.concat.editor.ui.editor.ModelTransferProgress
+import app.concat.editor.models.ModelDownload
 import app.concat.editor.ui.icons.ConcatIcons
 import java.io.File
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -113,11 +114,11 @@ fun SettingsScreen(onBack: () -> Unit, model: SettingsViewModel = viewModel()) {
             item { AiProviderSettings() }
             item { Heading(stringResource(R.string.phoneSettings_captionsModels)) }
             items(models.info.transcribers, key = { "t-${it.id}" }) { info ->
-                ModelRow(info, models.downloads[info.id]?.fraction, onDownload = { model.models.download(info) }, onDelete = { deleting = info })
+                ModelRow(info, models.downloads[info.id], onDownload = { model.models.download(info) }, onDelete = { deleting = info })
             }
             item { Heading(stringResource(R.string.phoneSettings_readAloudModels)) }
             items(models.info.speech, key = { "s-${it.id}" }) { info ->
-                ModelRow(info, models.downloads[info.id]?.fraction, onDownload = { model.models.download(info) }, onDelete = { deleting = info })
+                ModelRow(info, models.downloads[info.id], onDownload = { model.models.download(info) }, onDelete = { deleting = info })
             }
             if (!models.loaded) item { Text(stringResource(R.string.phoneCommon_loading), color = Palette.muted, fontSize = 12.sp) }
             item { Heading(stringResource(R.string.settings_about)) }
@@ -241,7 +242,7 @@ private fun About(label: String, value: String) {
 }
 
 @Composable
-private fun ModelRow(info: ModelInfo, progress: Float?, onDownload: () -> Unit, onDelete: () -> Unit) {
+private fun ModelRow(info: ModelInfo, progress: ModelDownload?, onDownload: () -> Unit, onDelete: () -> Unit) {
     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Palette.surface).padding(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -249,15 +250,14 @@ private fun ModelRow(info: ModelInfo, progress: Float?, onDownload: () -> Unit, 
                 ModelFacts(info)
             }
             when {
-                progress != null -> Text("${(progress * 100).toInt()}%", color = Palette.accent, fontSize = 12.sp)
+                progress != null -> Text(if (progress.unpacking) stringResource(R.string.phoneSheetParts_unpacking) else "${(progress.fraction * 100).toInt()}%", color = Palette.accent, fontSize = 12.sp)
                 info.downloaded && info.sizeBytes > 0 -> OutlinedButton(onClick = onDelete) { Text(stringResource(R.string.common_delete)) }
                 info.downloaded -> Text(stringResource(R.string.phoneSettings_ready), color = Palette.muted, fontSize = 12.sp)
                 else -> OutlinedButton(onClick = onDownload) { Text(stringResource(R.string.settings_download)) }
             }
         }
         if (progress != null) {
-            Spacer(Modifier.height(8.dp))
-            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+            ModelTransferProgress(progress)
         }
     }
 }

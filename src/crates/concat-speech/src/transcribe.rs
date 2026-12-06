@@ -191,6 +191,14 @@ const KNOWN_MODELS: &[KnownModel] = &[
         english_only: true,
     },
     KnownModel {
+        id: "tiny-q5_1",
+        label: "Tiny (Multilingual Q5_1)",
+        blurb: "Compressed multilingual model for phones, including Indonesian.",
+        approx_bytes: 32_152_673,
+        sha256: "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7",
+        english_only: false,
+    },
+    KnownModel {
         id: "tiny",
         label: "Tiny (Multilingual)",
         blurb: "Fastest draft, any language.",
@@ -207,6 +215,14 @@ const KNOWN_MODELS: &[KnownModel] = &[
         english_only: true,
     },
     KnownModel {
+        id: "base-q5_1",
+        label: "Base (Multilingual Q5_1)",
+        blurb: "Compressed multilingual model for phones, including Indonesian.",
+        approx_bytes: 59_707_625,
+        sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+        english_only: false,
+    },
+    KnownModel {
         id: "base",
         label: "Base (Multilingual)",
         blurb: "Solid captions, any language.",
@@ -221,6 +237,14 @@ const KNOWN_MODELS: &[KnownModel] = &[
         approx_bytes: 487_614_201,
         sha256: "c6138d6d58ecc8322097e0f987c32f1be8bb0a18532a3f88f734d1bbf9c41e5d",
         english_only: true,
+    },
+    KnownModel {
+        id: "small-q5_1",
+        label: "Small (Multilingual Q5_1)",
+        blurb: "Compressed multilingual model for phones, including Indonesian.",
+        approx_bytes: 190_085_487,
+        sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+        english_only: false,
     },
     KnownModel {
         id: "small",
@@ -244,10 +268,17 @@ fn model_archive(id: &str) -> String {
 /// The whisper.cpp commit the table's digests were taken at: what the
 /// fallback fetches is pinned to it, so `main` moving on changes nothing.
 const UPSTREAM_COMMIT: &str = "5359861c739e955e79d9a303bcbc70fb988958b1";
+// Q5_1 LFS/Xet digests verified against this immutable official revision.
+const Q5_UPSTREAM_COMMIT: &str = "c521a4b02f422512d734391fdf08bb08c0862f68";
 
 /// Where the mirror was filled from, and the second place a download tries.
 fn model_upstream(id: &str) -> String {
-    format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/{UPSTREAM_COMMIT}/ggml-{id}.bin")
+    let revision = if id.ends_with("-q5_1") {
+        Q5_UPSTREAM_COMMIT
+    } else {
+        UPSTREAM_COMMIT
+    };
+    format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/{revision}/ggml-{id}.bin")
 }
 
 /// Where downloaded models live: `<app data>/whisper-models/ggml-<id>.bin`.
@@ -2105,6 +2136,23 @@ mod tests {
             assert_eq!(*upstream, model_upstream(model.id));
             assert!(model.approx_bytes > 0);
         }
+    }
+
+    #[test]
+    fn mobile_q5_models_are_multilingual_and_pinned() {
+        for (id, bytes) in [
+            ("tiny-q5_1", 32_152_673),
+            ("base-q5_1", 59_707_625),
+            ("small-q5_1", 190_085_487),
+        ] {
+            let model = known(id).expect("quantized model is registered");
+            assert!(!model.english_only);
+            assert_eq!(model.approx_bytes, bytes);
+            assert_eq!(model.sha256.len(), 64);
+            assert!(model_upstream(id).contains(Q5_UPSTREAM_COMMIT));
+        }
+        assert!(LANGUAGES.iter().any(|(code, _)| *code == "id"));
+        assert!(model_upstream("base.en").contains(UPSTREAM_COMMIT));
     }
 
     #[test]

@@ -15,6 +15,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import app.concat.editor.R
+import app.concat.editor.models.chooseAutoClipModel
+import app.concat.editor.models.supportsAutoClipLanguage
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.lifecycle.AndroidViewModel
@@ -231,7 +235,13 @@ internal class AutoClipViewModel(application: Application, private val path: Str
     }
 
     private suspend fun startNative(snapshot: AutoClipState, source: AutoClipSource) {
-        require(snapshot.speechModel.isNotBlank()) { "Download a local speech model or configure remote ASR." }
+        val wantedLanguage = snapshot.language.takeUnless { it == "auto" }
+        val available = requireNotNull(api.models().transcribers.firstOrNull { it.id == snapshot.speechModel && it.downloaded }) {
+            "Download a local speech model or configure remote ASR."
+        }
+        require(available.supportsAutoClipLanguage(wantedLanguage)) {
+            "This speech model is English-only. Start a new analysis and choose a multilingual model for Bahasa Indonesia or Auto."
+        }
         check(source.matches(api.get(path))) { "Source changed. Select it again." }
         tracker.expect()
         withContext(NonCancellable) {
@@ -747,7 +757,9 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
     val clips = view?.clips.orEmpty().filter { view?.let { v -> AutoClipSource.capture(v, it.id) } != null }
     var clipId by remember { mutableStateOf(preferred) }
     var speechModel by remember { mutableStateOf<String?>(null) }
-    var language by remember { mutableStateOf<String?>(null) }
+    val defaultLanguage = LocalContext.current.resources.configuration.locales[0].language.takeIf { it == "id" }
+    var language by remember { mutableStateOf<String?>(defaultLanguage) }
+
     var target by remember(state.target) { mutableDoubleStateOf(state.target) }
     var count by remember(state.limit) { mutableIntStateOf(state.limit) }
     val actualIds = view?.clips.orEmpty().filter { it.mediaId == source?.media }.map { it.id }.toSet()
@@ -799,12 +811,23 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
         clipId = source?.clip ?: preferred?.takeIf { id -> clips.any { it.id == id } }
             ?: clipId?.takeIf { id -> clips.any { it.id == id } } ?: clips.firstOrNull()?.id
     }
-    LaunchedEffect(models.info.transcribers) {
-        if (models.info.transcribers.none { it.id == speechModel && it.downloaded })
-            speechModel = models.info.transcribers.firstOrNull { it.downloaded }?.id
+    LaunchedEffect(models.info.transcribers, language) {
+        speechModel = chooseAutoClipModel(models.info.transcribers, speechModel, language)
     }
+    val localReady = models.info.transcribers.any {
+        it.id == speechModel && it.downloaded && it.supportsAutoClipLanguage(language)
+    }
+    val remoteReady = transcriptPlan.remote && transcriptPlan.routes.any { it.enabled }
+    // The native Whisper path supports the full list. The Gemini adapters
+    // currently offer only explicit Indonesian and English language hints.
+    val languageOptions = if (transcriptPlan.remote) CAPTION_LANGUAGES.take(3) else CAPTION_LANGUAGES
+    val readyToTranscribe = if (transcriptPlan.remote) remoteReady && (!transcriptPlan.fallbackLocal || localReady) else localReady
     LaunchedEffect(view, state.pending) {
         if (view != null && !editing.busy) model.reconcile(editor, view)
+    }
+    models.error?.let { message ->
+        AlertDialog(onDismissRequest = store::dismissError, text = { Text(message) },
+            confirmButton = { TextButton(onClick = store::dismissError) { Text(stringResource(R.string.phoneCommon_ok)) } })
     }
     if (stockPicker) PixabayPickerDialog(onClose = { stockPicker = false }, onPicked = { brollFile = it; stockPicker = false })
     val pick = view?.let { v -> clipId?.let { AutoClipSource.capture(v, it) } }
@@ -846,22 +869,21 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                         color = ConcatColors.accent, style = ConcatType.label)
                     Text("Audio will be sent to your configured provider.", color = ConcatColors.fgMuted)
                 }
+                Text(stringResource(R.string.common_language), style = ConcatType.heading)
+                SpeechLanguagePicker(languageOptions, language, enabled = !busy) { language = it }
                 Text(if (transcriptPlan.remote) "Local speech model (fallback)" else "Local speech model", style = ConcatType.heading)
-                models.info.transcribers.forEach { item ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioButton(speechModel == item.id, { speechModel = item.id }, enabled = item.downloaded && !busy)
-                        Text(item.label, Modifier.weight(1f))
-                        if (!item.downloaded) TextButton(onClick = { store.download(item) }) { Text("Download") }
-                    }
+                Text("For Bahasa Indonesia or Auto, select a multilingual model. Q5_1 models use less storage than full models.", color = ConcatColors.fgMuted)
+                if (!models.loaded) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                ModelPicker(models.info.transcribers, speechModel, models.downloads, { speechModel = it.id }, store::download,
+                    enabled = !busy, canSelect = { it.supportsAutoClipLanguage(language) })
+                if (!localReady && (!transcriptPlan.remote || transcriptPlan.fallbackLocal)) {
+                    Text("Download a compatible local model to continue.", color = ConcatColors.warn)
                 }
-                Text("Language", style = ConcatType.heading)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(null to "Auto", "id" to "Indonesia", "en" to "English").forEach { (code, label) ->
-                        FilterChip(language == code, { language = code }, label = { Text(label) }, enabled = !busy)
-                    }
+                if (models.loaded && models.info.transcribers.isEmpty()) {
+                    OutlinedButton(onClick = store::refresh) { Text("Reload models") }
                 }
                 Button(onClick = { if (pick != null) model.start(pick, speechModel, language) },
-                    enabled = !busy && pick != null && (transcriptPlan.remote && transcriptPlan.routes.any { it.enabled } || models.info.transcribers.any { it.id == speechModel && it.downloaded }),
+                    enabled = !busy && pick != null && readyToTranscribe,
                     modifier = Modifier.fillMaxWidth()) { Text("Transcribe video") }
                 Text("Automatic pipeline", style = ConcatType.heading)
                 Text("Transcribe → rank → separate projects → export. Uses your chosen provider, highlight captions and last export settings.", color = ConcatColors.fgMuted)
@@ -873,8 +895,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(1, 3, 6).forEach { n ->
                         OutlinedButton(onClick = { automaticCount = n },
-                            enabled = !busy && pick != null && (transcriptPlan.remote && transcriptPlan.routes.any { it.enabled } ||
-                                models.info.transcribers.any { it.id == speechModel && it.downloaded }) &&
+                            enabled = !busy && pick != null && readyToTranscribe &&
                                 app.exports.state.value !is ExportState.Running) { Text("Top $n") }
                     }
                 }

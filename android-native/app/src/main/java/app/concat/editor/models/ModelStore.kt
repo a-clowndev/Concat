@@ -14,6 +14,7 @@ import app.concat.editor.api.ModelsInfo
 import app.concat.editor.api.errorMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
@@ -44,7 +45,7 @@ class ModelStore(private val context: Context, private val api: ConcatApi, priva
     val state: StateFlow<ModelsState> = _state
 
     init {
-        scope.launch { api.rawEvents.collect(::handle) }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) { api.rawEvents.collect(::handle) }
     }
 
     private fun handle(event: JSONObject) {
@@ -80,7 +81,7 @@ class ModelStore(private val context: Context, private val api: ConcatApi, priva
 
     fun download(model: ModelInfo) {
         if (model.id in _state.value.downloads) return
-        _state.update { it.copy(downloads = it.downloads + (model.id to ModelDownload(0, model.sizeBytes, false))) }
+        _state.update { it.copy(downloads = it.downloads + (model.id to ModelDownload(0, model.sizeBytes, false)), error = null) }
         scope.launch {
             try {
                 api.modelsDownload(kindOf(model), model.id)
