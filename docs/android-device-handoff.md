@@ -1,0 +1,117 @@
+# Concat Android — physical-device QA & development handoff
+
+Last checkpoint: 2026-12-06 (Asia/Jakarta).
+
+## 1. Scope and source of truth
+
+- Repository: https://github.com/a-clowndev/Concat
+- Work only on `integration/main-multi-klip-addons` (or a reviewable child branch). Do not force-push, reset, delete, or overwrite upstream `main`.
+- Upstream baseline: `d23fe5b18fe584fe893668fceba3168c183d54c7`.
+- Fancam commit: `24916eb97b5464907e2c07d674dbdefd25d49d09`.
+- Auto Clip + Fancam restored application source: `e6d0faa6161f35bc7abad064ba383024cad048ec`.
+- Automatic APK prerelease publishing commit: `5f4363e2d368a5cf025538665925847d5b0f826a`. The handoff document itself is documentation only; no application code is changed.
+- **Add features to the existing Concat Android app.** Keep the original home, native Compose editor, timeline, project format, export settings and native editing tools. Add-ons use the same project/engine/timeline and are not a replacement editor or a second application.
+- Preserve user's projects, media, signing keys and account settings. Do not silently bypass membership, access controls, or provider authentication.
+
+## 2. CI and APK
+
+- https://github.com/a-clowndev/Concat/releases
+- Release-enabled workflow: https://github.com/a-clowndev/Concat/actions/runs/47619687019 (at handoff, queued behind build 47619432598; publication not yet confirmed).
+- `.github/workflows/mobile.yml` builds ARM64 and x86_64. ARM64 is the phone APK; x86_64 is an internal emulator smoke build, not a phone APK. Successful API 30/35 smoke and ARM64 native library alignment checks gate release.
+- Releases have non-`v*` tag names `android-addons-<12-char-source-sha>-<run-id>-<attempt>`, an ARM64 `.apk` asset and `SHA256SUMS.txt`. They are prereleases. Fetch an existing successful release for the exact application source being tested. Never assume a pending workflow produced an APK.
+- The previous recovered source was reported to have passed both CI builds and API 30/35 launch/export smoke tests before the original fork was deleted; logs for deleted runs may not be accessible. The physical ARM64 test remains outstanding.
+- Existing debug/CI signer is generated per build. Do not assume APKs can update each other, or uninstall an installed app on signature mismatch. Compare certificates, check version, and use the same existing signing key via authorized secrets when available. No new keystore should overwrite an existing key. A separate test target/device is acceptable after confirming data isolation; do not change production app ID simply to get an install to pass.
+- The original upstream release workflow and `main` must stay unchanged.
+
+## 3. Connect the actual Android phone (Codex local)
+
+Target device, if available: user's Samsung Galaxy S20 FE SM-G780G (ARM64, Android 13); discover properties instead of assuming. Codex running locally on a computer with Android SDK platform-tools and ADB access can operate a connected authorized phone. Cloud Codex does not automatically see local USB devices. Do not claim a physical test from an emulator.
+
+1. Enable Developer Options and USB debugging on the phone. Connect via USB data cable, unlock, and accept the computer's RSA authorization. Alternatively Android Wireless debugging: pair and connect using the actual IP/ports displayed on the phone, only on a trusted network.
+2. Inspect `adb devices -l`. If no device or unauthorized/offline, document the blocker and request only the necessary on-device confirmation. If multiple devices are attached, select the intended serial explicitly. Do not test a different person's device.
+3. Run preflight (no app data changes):
+
+```bash
+git clone --branch integration/main-multi-klip-addons https://github.com/a-clowndev/Concat.git
+cd Concat
+git status --short
+git log -3 --oneline
+adb devices -l
+# Set ANDROID_SERIAL to the chosen device serial from the preceding command.
+adb shell getprop ro.product.model
+adb shell getprop ro.build.version.sdk
+adb shell getprop ro.product.cpu.abilist
+adb shell pm path app.concat.editor
+```
+
+Use an exact, verified release tag and download only its ARM64 APK and checksum to a staging directory:
+
+```bash
+# TAG must be an existing successful prerelease, verified against its source and CI.
+gh release view "$TAG" --repo a-clowndev/Concat
+mkdir -p /tmp/concat-qa-apk
+gh release download "$TAG" --repo a-clowndev/Concat --dir /tmp/concat-qa-apk --pattern 'Concat-*-android-arm64.apk' --pattern 'SHA256SUMS.txt'
+(cd /tmp/concat-qa-apk && sha256sum -c SHA256SUMS.txt)
+```
+
+Verify `apksigner verify --print-certs <apk>` and app package/version/ABI. If package `app.concat.editor` already exists, pull its base APK to a local temporary directory with `adb shell pm path` / `adb pull` and compare certificates using apksigner. Do not collect other apps' data. Do not use `adb uninstall`, `pm clear`, factory reset, root, signature bypass, downgrade, or destructive backup/restore. If signer differs, report BLOCKED and keep prior projects. If signer matches or app absent, use `adb install -r <apk>`, verify successful install and inspect package metadata. Don't blanket grant permissions on the user's phone; exercise runtime prompts and accept only task-relevant permissions.
+
+## 4. Testing rules and evidence
+
+- Read `AGENTS.md` and existing tests/source first; do not replace Concat with a generated UI. Use app-owned native screens and real interactions.
+- Use a dedicated disposable QA project and controlled synthetic/self-owned fixtures, not user's existing projects. Video fixtures: portrait and landscape, speech (Indonesian and English), no-speech/silent, rotated, trimmed, two test faces with known movement (consenting actors or properly licensed test material), brief occlusion, edge of frame. Keep a manifest of duration, fps, resolution, exact expected times and origin. If unavailable, mark coverage BLOCKED; do not invent detections.
+- Automate via ADB / UIAutomator (or Appium if already available). Read live UI tree and screenshots, use semantic labels and bounds, not blindly guessed screen coordinates. A manual tap is not the default test strategy. Capture screenshots, UI dumps, logcat, exit codes and actual exported files. Record exact source SHA, tag, signer fingerprint, OS/API/ABI, device model, fixture hashes and expected vs observed results. Mask device identifiers and private contents before sharing.
+- Existing `scripts/ci/smoke-android.sh` is useful for launch regression, but it force-stops the app, enlarges and clears global logcat, and installs with `-r -g` by default. On a personally used phone prefer a non-clearing bounded logcat capture and a targeted launch, or use `--no-install` only on an isolated QA device after checking effects. Its `--export` path requires an internal APK built with `-Psmoke=true`; **do not run it against the shipping release APK or mistake it for a full native UI export test**. Use an actual UI-driven export on the release APK.
+- For screenshots: `adb exec-out screencap -p` (save local file); for hierarchy: `adb shell uiautomator dump /sdcard/concat-qa-window.xml` then pull only that file; for launch/crash evidence include bounded logcat filtered to app/process and ANR/native crashes. Never upload credentials, personal project content, or raw device properties to a public repo.
+- Store evidence on the local machine in an ignored QA output directory, with a machine-readable matrix (case ID, fixture, expected, observed, PASS/FAIL/BLOCKED/NOT_IMPLEMENTED, artifact paths, build SHA). Commit only sanitized summaries/repro steps and tests. Screenshots are not proof of function: check saved changes and exported pixels/audio when relevant.
+- Verify only the exact case tested; no blanket percentages or 100% claims. An emulator pass is not an ARM64 phone pass, screen present is not feature complete, and exported MP4 must decode successfully. A missing feature is NOT_IMPLEMENTED, not FAIL or PASS. For reproducible defects, fix root cause on the integration branch, add regression test, rerun affected and nearby tests, commit narrowly, and retest the exact replacement APK. Do not commit or publish a broken release.
+- User must authorize any destructive change, app data deletion or actions affecting real projects; otherwise continue autonomous QA.
+
+## 5. Prioritized physical device acceptance matrix
+
+| ID | Required action | Pass criterion |
+| --- | --- | --- |
+| P0-01 | Install exact verified ARM64 APK | Signature and ABI compatible; install successful; no existing project loss |
+| P0-02 | Open app, wait 60 seconds, background/resume | Native home opens; no Java/native crash, ANR or missing native libraries |
+| P0-03 | Create disposable project, open editor, navigate toolbar/settings | Original Concat native home and timeline; no replacement UI, missing existing controls or navigation regression |
+| P0-04 | Import real test MP4, play, scrub, trim, split, undo/redo | Correct media preview, timeline duration and edits; no hang or crash |
+| P0-05 | Save, close, reopen and resume after restart | Test project, media paths, edits and keyframes persist; unrelated projects unchanged |
+| P0-06 | Export a short native timeline through release UI | Actual playable MP4; ffprobe validates resolution, duration, fps and audio; no frozen UI or ANR |
+| AC-01 | Select local normal-speed video, open Auto Clip | Add-on is reachable inside native editor; original tools still available |
+| AC-02 | Download/select local speech model; Auto/Indonesian/English | State/progress/completion correct; actual speech timestamps/text checked against fixture; model reuse |
+| AC-03 | Find moments with 15/30/45/60s and 1–6 limit | Bounded timestamp ranges, ranks and count; no overlap/out-of-bounds, graceful no moments |
+| AC-04 | Select subset, append to existing native timeline | Exactly selected ranges map to source offsets/frame boundaries; no overwrite of existing timeline; persistence and undo verified |
+| AC-05 | Trim source, try silent, too short and unsupported-speed inputs, cancel analysis | Correct source alignment, useful error/no-result state, no invalid or partial insertion |
+| AC-06 | Export appended clip(s) through native export | Output content/order, duration and audio correspond to selected moments; decode/playback verified |
+| FC-01 | Choose eligible local 1x clip, frame and face in Fancam | Face options visible; selected person correct; no-face case reports gracefully |
+| FC-02 | Apply 1x/1.25x/2x zoom tracking; confirm/cancel | Native keyframes applied to selected clip only; cancellation leaves transform intact |
+| FC-03 | Face moves, multiple faces, brief occlusion, frame edges; export | Target stays in frame within expected transform; bounded coordinates, stable motion, output visually verified |
+| FC-04 | Undo/redo, save/reopen, ineligible rotated/cropped/masked/speed clips | Correct keyframe persistence and reject unsupported inputs without modifying clip |
+| REG-01 | Native text/audio/captions/effects/overlay and export | Pre-existing editor functionality still works; no UI regression |
+| REG-02 | Rotate/resume, permission denied/retry, offline local features, low storage where safe | Graceful behavior/no ANR; no corruption or loss of project |
+
+Test actual device and emulator independently. Record runtime/thermal constraints of long video tests without forcing unsafe temperatures. Retest with relevant project aspect ratios. No need to collect personal media.
+
+## 6. What is implemented vs backlog (as of application source checkpoint)
+
+Implemented at source level (physical proof pending):
+- Auto Clip: `AutoClipAddon.kt`, `AutoClipRanges.kt`, `MomentFinder.kt`. Local transcription through native caption service, model selection/download, language Auto/ID/EN, 15/30/45/60s, 1–6 moments, local heuristic scores, selection and atomic `addMomentRanges` append to native timeline. Not an LLM-based service or separate timelines.
+- Fancam: `FancamAddon.kt`, `ai/FaceTracking.kt`, `ai/FancamTrack.kt`. ML Kit face selection, tracking and native transform keyframes, zoom 1–2x, confirmation/undo. Eligible local normal-speed clips 0.5–600s with geometry limitations; standalone flow and robust real-device behavior are not established.
+- Existing focused local tests: `android-native/tests/AutoClipRangesTest.kt`, `MomentFinderTest.kt`, `FancamTrackTest.kt`; native wire and command changes in `src/crates/concat-api/src/wire.rs` and `src/crates/concat-doc/src/commands/{clips,mod}.rs`.
+
+Not yet implemented / incomplete:
+1. URL download/import/media bin/share integration using permitted sources.
+2. Configurable remote ASR and LLM providers (OpenAI-compatible, Gemini, Anthropic where applicable), secure API key persistence, custom model/prompt, connectivity/health/error handling, priority/failover. Real provider tests only with authorized user credentials; no secrets in logs or git.
+3. Timestamp validation, chunk recovery/checkpoints, retries, FIFO rate limiting for RPM/TPM/RPD, backoff and 429; persistent workflow/foreground work and cancellation/restart.
+4. Full moment review: thumbnail/preview/title/reason/score, editable trim, separate native projects/timelines where appropriate.
+5. Auto Reframe, enhanced Fancam direct entry flow, smooth tracking/multiple subjects/occlusion, actual export verification.
+6. Auto Caption word highlights and requested seven styling presets on native timeline. Original caption feature already exists; extend it rather than replace.
+7. B-roll from local media and properly licensed Pixabay integration, decorations/auto zoom, titles, emoji, progress, watermark, transitions using existing Concat primitives.
+8. Manual and automatic top 1/3/6 end-to-end pipeline and batch export/results management.
+9. Long-lived release signing and upgrade verification, with project retention. Never commit a private key.
+
+Do not mark missing items verified because their UI or a stub exists. Prioritize P0 regression and current add-ons on the real device before expanding features. Continue remaining tasks only in the user's authorized scope; preserve app design and update handoff with actual current state.
+
+## 7. Reporting/checkpoints
+
+Use a concise status table and include the exact release link, test evidence, unresolved blockers, original UI regressions, defects fixed, and commit SHA. Distinguish physical ARM64, emulator, unit and CI checks. Keep working autonomously on independent tests/fixes; ask only when truly blocked by device authorization, protected credentials, or risk to user data.
