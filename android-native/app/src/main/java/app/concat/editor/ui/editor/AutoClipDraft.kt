@@ -20,7 +20,7 @@ internal fun readBatchOptions(p: Properties, key: String): BatchOptions {
     fun n(name: String, fallback: Int = 0) = v(name, fallback.toString()).toInt()
     return BatchOptions(b("export"), b("captions", true), v("style", "concat.highlight"), v("placement", "bottom"),
         b("title"), v("watermark"), b("zoom"), v("broll"), b("progress"), v("emoji"), b("fade"),
-        v("aspect", "source"), v("reframe", "fit"), n("resolution"), n("fps"), v("quality"),
+        v("aspect", "portrait"), v("reframe", "fit"), n("resolution"), n("fps"), v("quality"),
         b("keywordHighlight", true), b("autoEmoji"), b("hookZoom"),
         List(n("assets").also { require(it in 0..10) }) { v("asset.$it").also { path -> require(path.isNotBlank()) } },
         b("autoBroll"), b("brollTransition"), v("captionLayout", "style"))

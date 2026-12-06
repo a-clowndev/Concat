@@ -136,8 +136,19 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
         confirmButton = { TextButton(onClick = { queue.remove(job.id); confirmRemove = null }) { Text("Remove") } },
         dismissButton = { TextButton(onClick = { confirmRemove = null }) { Text("Cancel") } }) }
     confirmClone?.let { job -> AlertDialog(onDismissRequest = { confirmClone = null }, title = { Text("Retry with current provider settings?") },
-        text = { Text("Creates a new job with current speech/ranking routes. Existing review and results stay unchanged. Remote routes can send audio/transcripts off-device.") },
-        confirmButton = { TextButton(onClick = { queue.retryWithCurrentProviders(job.id); confirmClone = null }) { Text("Create job") } },
+        text = { Text("Start from the previous render settings and current provider routes. Adjust any option before submitting a new job. Existing reviews and results stay unchanged.") },
+        confirmButton = { TextButton(onClick = {
+            confirmClone = null
+            inputs = listOf(job.input)
+            options = job.config.render
+            language = job.config.language.takeUnless { it == "auto" }
+            model = job.config.localModel.ifBlank { null }
+            target = job.config.target; count = job.config.count; automatic = job.config.automatic
+            longVideoBase = job.config.longVideoBase
+            transcript = defaultT; moment = defaultM
+            if (transcript.remote && language !in listOf(null, "id", "en")) language = null
+            setup = true; resultTab = false
+        }) { Text("Configure new job") } },
         dismissButton = { TextButton(onClick = { confirmClone = null }) { Text("Cancel") } }) }
     (error ?: message ?: models.error)?.let { value -> AlertDialog(onDismissRequest = {
         error = null; queue.dismissMessage(); app.models.dismissError()
@@ -265,7 +276,12 @@ private fun ClipResultsLibrary(jobs: List<ClipQueueJob>, onOpen: (String, String
             .filter { it.isNotBlank() }.distinct().filterNot { app.clipQueue.isLocked(it) }
         outputs = withContext(Dispatchers.IO) {
             paths.flatMap { runCatching { AutoClipReviewStore.forProject(app.filesDir, it).load().outputs }.getOrDefault(emptyList()) }
-                .distinctBy { it.project }.asReversed()
+                .distinctBy { it.project }.asReversed().map { output ->
+                    val present = output.published.isNotBlank() && runCatching {
+                        app.contentResolver.openFileDescriptor(Uri.parse(output.published), "r")?.use { it.statSize != 0L } ?: false
+                    }.getOrDefault(false)
+                    if (present) output else output.copy(published = "")
+                }
         }
     }
     deleteExport?.let { output -> AlertDialog(onDismissRequest = { deleteExport = null },

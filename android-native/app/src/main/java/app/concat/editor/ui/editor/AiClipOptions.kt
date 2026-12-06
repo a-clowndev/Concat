@@ -103,7 +103,7 @@ internal fun ClipRenderOptions(options: BatchOptions, enabled: Boolean, change: 
 
 @Composable
 internal fun MomentCorrectionDialog(moment: MomentCandidate, actual: MomentCandidate, lines: List<SpeechLine>, saved: MomentDraft?, position: Double,
-    onSeek: (Double) -> Unit, onClose: () -> Unit, onSave: (MomentDraft) -> Unit) {
+    onSeek: (Double) -> Unit, onPlay: () -> Unit, onClose: () -> Unit, onSave: (MomentDraft) -> Unit) {
     var title by remember(moment.id) { mutableStateOf(saved?.title ?: moment.title) }
     var corrections by remember(moment.id) { mutableStateOf(saved?.corrections.orEmpty()) }
     val draft = MomentDraft(title, corrections)
@@ -113,6 +113,7 @@ internal fun MomentCorrectionDialog(moment: MomentCandidate, actual: MomentCandi
     AlertDialog(onDismissRequest = onClose, title = { Text("Edit moment") }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(title, { title = it.take(100) }, label = { Text("Opening title") }, modifier = Modifier.fillMaxWidth())
+            TextButton(onClick = onPlay) { Text("Loop moment") }
             Text("Tap a word or segment to correct it. Blank removes it. Original timestamps stay intact.", color = ConcatColors.fgMuted)
             androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 210.dp)) {
                 items(items.size) { i ->
@@ -134,6 +135,6 @@ internal fun MomentCorrectionDialog(moment: MomentCandidate, actual: MomentCandi
                 }
             }
         }
-    }, confirmButton = { TextButton(onClick = { onSave(MomentDraft(title, corrections)) }) { Text("Save") } },
+    }, confirmButton = { TextButton(onClick = { onSave(MomentDraft(title, picked?.let { corrections + (it to text) } ?: corrections)) }) { Text("Save") } },
         dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } })
 }

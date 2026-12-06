@@ -593,6 +593,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                 original.rateNum, original.rateDen)
                             check(created != path && api.get(created).name == name) { "Could not identify created project." }
                             target = created
+                            if (externalOwner?.startsWith("queue-") == true) app.clipQueue.markRendering(created)
                             val imported = api.import(created, file.absolutePath)
                             val media = imported.createdId ?: imported.media.firstOrNull { it.path == file.absolutePath }?.id
                                 ?: error("Could not identify output media.")
@@ -740,6 +741,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             val existingPath = checkNotNull(existing).project
                             check(existingPath != path)
                             target = existingPath
+                            if (externalOwner?.startsWith("queue-") == true) app.clipQueue.markRendering(existingPath)
                             api.open(existingPath)
                         }
                         val saved = checkNotNull(existing)
@@ -761,7 +763,12 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             app.exports.start(projectPath, output.name, output.width, output.height, choice).getOrThrow()
                             if (batchCancel) app.exports.cancel()
                             // The same export manager publishes the real engine output.
-                            val terminal = app.exports.state.first { it is ExportState.Done || it is ExportState.Failed }
+                            val terminal = app.exports.state.first { status ->
+                                if (status is ExportState.Running) state.update { it.copy(
+                                    stage = "Batch export " + (completed + 1) + "/" + ranges.size + " · " + (status.fraction * 100).toInt() + "%",
+                                    progress = ((completed + status.fraction) / ranges.size).coerceIn(0f, 1f)) }
+                                status is ExportState.Done || status is ExportState.Failed
+                            }
                             batchExporting = false
                             if (terminal is ExportState.Failed) {
                                 if (terminal.cancelled && batchCancel) break
@@ -785,6 +792,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                         if (closing != null && closing != path) withContext(NonCancellable) {
                             runCatching { api.close(closing, save = false) }
                         }
+                        if (externalOwner?.startsWith("queue-") == true) app.clipQueue.markRendering(null)
                     }
                 }
                 if (batchCancel) state.update { it.copy(error = "Batch cancelled. Completed projects and exports are preserved. Resume when ready.") }
@@ -1014,6 +1022,12 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
         val actual = moment.withTrim(state.trims[moment.id], source?.length)
         MomentCorrectionDialog(moment, actual, state.lines, state.drafts[moment.id], editing.position - (view?.clip(source?.clip)?.start ?: 0.0),
             onSeek = { t -> editor.scrubTo((view?.clip(source?.clip)?.start ?: 0.0) + t) },
+            onPlay = {
+                val clip = view?.clip(source?.clip)
+                if (source != null && clip != null && view != null) runCatching {
+                    momentPreviewRange(source, moment, state.trims[moment.id], view.fps, clip.start)
+                }.getOrNull()?.let { editor.playMomentPreview(it.first, it.second, loop = true) }
+            },
             onClose = { editMoment = null }, onSave = { model.setDraft(moment.id, it); editMoment = null })
     }
     ToolPanel("Auto Clip", onClose = { if (state.stage !in setOf("Adding moments", "Adding captions") || !state.running) close() }, scroll = false) {
@@ -1182,6 +1196,11 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                 }
                                 Text(moment.text.take(if (expanded == moment.id) 1200 else 160), color = ConcatColors.fg)
                                 if (moment.reason.isNotBlank()) Text(moment.reason, color = ConcatColors.fgMuted, style = ConcatType.label)
+                                val cues = remember(state.lines, actual, state.drafts[moment.id]) {
+                                    clipCues(captionWindow(correctedLines(state.lines, state.drafts[moment.id]), actual.start, actual.end - actual.start), actual.end - actual.start)
+                                }
+                                if (cues.isNotEmpty()) Text(cues.take(4).joinToString(" · ") { "%.1fs %s".format(it.at, it.keyword) },
+                                    color = ConcatColors.accent, style = ConcatType.caption)
                                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     TextButton(enabled = canReview && preview != null,
                                         onClick = { preview?.let { editor.playMomentPreview(it.first, it.second, loop = true) } }) { Text("Play") }

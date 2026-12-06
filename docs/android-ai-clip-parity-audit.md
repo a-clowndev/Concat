@@ -47,3 +47,16 @@ Previous source paths below are relative to that project's `app/src/main/java/id
 4. P1: pre-render style and resolution preview/presets, keyword-driven decorations, automatic vertical fit/face keyframes integrated into native separate projects, optional multi-asset B-roll with recorded source/credit, transition boundaries.
 5. P1: unified results/history integrated into home, explicit export and cleanup; preserve user videos and project documents.
 6. Verify each on both emulator APIs and physical ARM64. Real remote credentials and authorized source video remain user-controlled. No claims of 100% parity until these are implemented and directly exercised.
+
+
+## Queue and native render integration checkpoint
+
+The integration branch now includes the following source changes, retaining native Concat project editing and export. The source-only test count below is not a claim of physical-device parity.
+
+- A01/A02/A09/A12/A13/A14/A27/A28: process-owned serial scheduler, durable immutable job configuration, multi-document and authorized link submissions, share/notification entry, per-job provider choice, reorder, pause, cancel, explicit recovery, error copy, clone/reconfigure, and separate native review/export jobs.
+- A06/A07/A26: bounded local transcript cache keyed by exact source SHA-256 + model/language/window, optional small-to-base policy for long queue sources, explicit cache clearing, preserved native source and outputs. Removing a record only discards unreferenced source staging and grants.
+- A16/A17/A18: persisted selection, timed cue display, per-moment title and word/segment replacements/deletions, actual source-bounded trim extension and repeat preview.
+- A19/A20/A21/A22/A23/A24: native animated style cards, caption layout and placement, semantic highlights and emoji cues, hook zoom, progress/title/watermark, aspect and fit/cover/face keys, multi-asset speech-timed/interval B-roll, sweep, and per-job export presets. Face detection explicitly falls back to centered crop when unavailable.
+- A25: unified project receipt history with open/play/share and explicit published MP4 deletion; source and editable project remain. Existing output checks prevent unnecessary re-rendering.
+- Scope limits: user-authorized single YouTube downloads only; no protected streams, arbitrary playlists, credentials bypass or scraping. Pixabay uses keyword suggestions and individually approved downloads (automated placement of selected assets, no automatic bulk download); authenticated LAN/Tailscale via HTTPS only. Original UI/assets are not replaced with another application's.
+- Local verification: 87 reported checks across review, range, moment finder, queue ordering/restart, decoration planning, and local content cache, with native headless batch smoke added to the Android CI path. Native compile, actual publication and physical-device verification must be reported from the matching CI run / connected device, not inferred from earlier releases.

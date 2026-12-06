@@ -109,7 +109,7 @@ internal data class BatchOptions(
     val export: Boolean, val captions: Boolean, val style: String, val placement: String,
     val title: Boolean, val watermark: String, val zoom: Boolean, val broll: String = "",
     val progress: Boolean = false, val emoji: String = "", val fade: Boolean = false,
-    val aspect: String = "source", val reframe: String = "fit", val resolution: Int = 0,
+    val aspect: String = "portrait", val reframe: String = "fit", val resolution: Int = 0,
     val fps: Int = 0, val quality: String = "", val keywordHighlight: Boolean = true,
     val autoEmoji: Boolean = false, val hookZoom: Boolean = false,
     val brollPaths: List<String> = emptyList(), val autoBroll: Boolean = false,
@@ -129,7 +129,7 @@ internal data class BatchOptions(
             .joinToString("\u0000").toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 
-    fun legacyCompatible() = aspect == "source" && reframe == "fit" && resolution == 0 && fps == 0 &&
+    fun legacyCompatible() = aspect == "portrait" && reframe == "fit" && resolution == 0 && fps == 0 &&
         quality.isEmpty() && keywordHighlight && !autoEmoji && !hookZoom && brollPaths.isEmpty() &&
         !autoBroll && !brollTransition && captionLayout == "style"
 

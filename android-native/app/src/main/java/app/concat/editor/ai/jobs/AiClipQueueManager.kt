@@ -44,8 +44,10 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
     private var requested: ClipJobStatus? = null
     private var stopAfterCurrent = false
     private var owner = ""
+    private val rendering = MutableStateFlow<String?>(null)
+    fun markRendering(path: String?) { rendering.value = path }
 
-    fun isLocked(path: String): Boolean = jobs.value.any {
+    fun isLocked(path: String): Boolean = rendering.value == path || jobs.value.any {
         it.project == path && it.status in setOf(ClipJobStatus.RUNNING, ClipJobStatus.WAITING)
     }
 
@@ -88,18 +90,6 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
     fun retry(id: String) { action { it.requeue(id) }; start() }
     fun exportSelected(id: String) { action { it.enqueueRender(id) }; start() }
 
-    // Explicit new config creates a separate job; never destroys a previous transcript or output.
-    fun retryWithCurrentProviders(id: String) {
-        action { repo ->
-            val job = requireNotNull(repo.get(id))
-            require(job.status !in setOf(ClipJobStatus.RUNNING, ClipJobStatus.WAITING))
-            val config = job.config.copy(transcriptPlan = app.aiSettings.plan(AiTask.TRANSCRIPT).json().toString(),
-                momentPlan = app.aiSettings.plan(AiTask.MOMENT).json().toString())
-            repo.add(listOf(ClipQueueJob(job.input, config)))
-        }
-        start()
-    }
-
     fun remove(id: String) = action { repo ->
         val old = requireNotNull(repo.get(id))
         require(old.status != ClipJobStatus.RUNNING)
@@ -108,6 +98,9 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
         // and project folders are exclusively managed by Concat/Android's existing UI.
         if (old.project.isBlank()) {
             File(app.filesDir, "ai-clip-sources/${old.id}").deleteRecursively()
+        }
+        if (old.input.kind == ClipInputKind.GALLERY && repo.jobs.value.none { it.input == old.input }) {
+            runCatching { app.contentResolver.releasePersistableUriPermission(Uri.parse(old.input.value), Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         }
     }
 
@@ -352,13 +345,28 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
                 }
                 loaded.candidates.isEmpty() -> active.resumeQueuedReview()
             }
-            val done = active.state.first { !it.running }
+            var done = active.state.first { !it.running }
+            // A previous "create projects" batch may have been paused before the
+            // queued export request. Finish it and publish its same selected IDs.
+            if (requested == null && done.error == null && job.phase == ClipJobPhase.RENDER &&
+                loaded.batch?.options?.export == false && done.batch == null) {
+                val previous = requireNotNull(loaded.batch)
+                val opts = previous.options.copy(export = true)
+                val chosen = done.candidates.filter { it.id in previous.ids }
+                active.separateOutputs(null, chosen, true, opts.captions, opts.style, opts.placement,
+                    opts.title, opts.watermark, opts.zoom, optionsOverride = opts)
+                done = active.state.first { !it.running }
+            }
             active.flushReview()
             if (requested != null) return@supervisorScope requested!!
             done.error?.takeIf { it.isNotBlank() }?.let { error(it) }
             check(done.candidates.isNotEmpty()) { "No moments were found." }
             if (cfg.automatic || job.phase == ClipJobPhase.RENDER) {
-                check(done.batch == null && done.automatic == null && done.outputs.any { it.published.isNotBlank() }) {
+                val expectedIds = if (job.phase == ClipJobPhase.RENDER)
+                    (loaded.batch?.ids?.toSet() ?: loaded.selected ?: loaded.candidates.map { it.id }.toSet())
+                    else done.candidates.take(cfg.count).map { it.id }.toSet()
+                check(done.batch == null && done.automatic == null && expectedIds.isNotEmpty() &&
+                    expectedIds.all { id -> done.outputs.any { it.id == id && it.published.isNotBlank() } }) {
                     "Export incomplete; resume the saved batch."
                 }
                 ClipJobStatus.COMPLETE
@@ -375,6 +383,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
             }
             } finally {
             controller = null
+            markRendering(null)
             val closing = repo.get(job.id)?.project?.ifBlank { path }.orEmpty()
             if (closing.isNotBlank()) runCatching { app.api.close(closing, save = false) }
             }

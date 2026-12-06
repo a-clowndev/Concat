@@ -208,7 +208,11 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
         val analysis = autoClip.state.value
         if (analysis.running && analysis.stage != "Loading review") panel = Panel.AutoClip
         else closeScope.launch {
-            try { if (analysis.source != null) autoClip.flushReview() } catch (_: Exception) { return@launch }
+            try { if (analysis.source != null) autoClip.flushReview() } catch (_: Exception) {
+                autoClip.state.value = autoClip.state.value.copy(error = "Could not save AI Clip review. Try closing again.")
+                panel = Panel.AutoClip
+                return@launch
+            }
             model.close(onClosed)
         }
     }
