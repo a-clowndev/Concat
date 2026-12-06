@@ -459,3 +459,61 @@ jobs:
           name: smoke-android-api${{ matrix.api }}
           path: smoke-android/
           if-no-files-found: warn
+
+  publish-addons-apk:
+    name: Publish Android add-ons prerelease
+    # Never publish on main, pull requests, reusable release calls, or other forks.
+    if: >-
+      github.repository == 'a-clowndev/Concat' &&
+      github.ref == 'refs/heads/integration/main-multi-klip-addons' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: [android, android-smoke]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: Concat-android-arm64
+          path: release-apk
+      - name: Publish verified phone APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          cd release-apk
+          shopt -s nullglob
+          apks=(Concat-*-android-arm64.apk)
+          if (( ${#apks[@]} != 1 )) || [[ ! -s "${apks[0]}" ]]; then
+            echo '::error::Expected exactly one nonempty ARM64 APK'
+            exit 1
+          fi
+          apk="${apks[0]}"
+          sha256sum "$apk" > SHA256SUMS.txt
+          # Run-specific, non-v tag: no overwrite or upstream desktop release.
+          tag="android-addons-${SOURCE_SHA:0:12}-${RUN_ID}-${RUN_ATTEMPT}"
+          cat > notes.md <<EOF
+          Android ARM64 APK for the Concat add-ons integration branch.
+
+          Source commit: ${SOURCE_SHA}
+          Build: https://github.com/${GH_REPO}/actions/runs/${RUN_ID}
+
+          ARM64 build and 16 KB library alignment checks passed. The same source
+          passed launch and export smoke tests on Android API 30 and 35 (x86_64).
+          Physical ARM64 device behavior has not been validated by those tests.
+
+          This is a CI-signed preview, not an official Concat stable release.
+          Its signing key is generated per run, so it might not install over
+          previous APKs. Preserve project data; do not uninstall just to update.
+          EOF
+          gh release create "$tag" "$apk" SHA256SUMS.txt \
+            --target "$SOURCE_SHA" \
+            --title "Concat Android Add-ons (${SOURCE_SHA:0:12})" \
+            --notes-file notes.md --prerelease --latest=false
+          gh release view "$tag" --json url,tagName,isDraft,isPrerelease,assets \
+            --jq '{url,tagName,isDraft,isPrerelease,assets:[.assets[].name]}'
