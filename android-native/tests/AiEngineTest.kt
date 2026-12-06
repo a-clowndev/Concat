@@ -123,6 +123,33 @@ fun main(): Unit = runBlocking {
     val generateZero=JSONObject("""{"candidates":[{"finishReason":"STOP","content":{"parts":[{"audioTranscription":{"words":[{"word":"Halo","startOffset":"0s","endOffset":"0.1s"},{"word":"dunia","startOffset":"0.1s","endOffset":"0.1s"}]}}]}}]}""")
     check(AiEngine.parseGeminiGenerateAnnotations(generateZero,0.0,2.0)==listOf(Kata("Halo dunia",0.0,0.1)))
     pass("GenerateContent native timestamp response, rejection of text-only and incomplete response")
+    // Recreate the exact reported #57 start regression on both response envelopes:
+    // word #56 starts at 19.0s; word #57 starts at 12.5s, within the same 20s window.
+    val incident57Annotations = org.json.JSONArray()
+    for(i in 1..57) {
+        val a = when(i) { 56 -> 19.0; 57 -> 12.5; else -> (i-1)*0.2 }
+        incident57Annotations.put(JSONObject().put("type","word_info").put("text","kata$i")
+            .put("start_offset",String.format(java.util.Locale.US,"%.3fs",a))
+            .put("end_offset",String.format(java.util.Locale.US,"%.3fs",a+0.1)))
+    }
+    val incident57 = interaction((1..57).joinToString(" "){"kata$it"},incident57Annotations.toString())
+    fun alternateEnvelope(annotations:org.json.JSONArray):JSONObject {
+        val words = org.json.JSONArray()
+        for(i in 0 until annotations.length()) {
+            val a = annotations.getJSONObject(i)
+            words.put(JSONObject().put("word",a.getString("text"))
+                .put("startOffset",a.getString("start_offset")).put("endOffset",a.getString("end_offset")))
+        }
+        return JSONObject().put("candidates",org.json.JSONArray().put(JSONObject().put("finishReason","STOP")
+            .put("content",JSONObject().put("parts",org.json.JSONArray().put(JSONObject().put("audioTranscription",
+                JSONObject().put("words",words)))))))
+    }
+    val incident57Alt = alternateEnvelope(incident57Annotations)
+    for(error in listOf(runCatching{AiEngine.parseGeminiAnnotations(incident57,140.0,20.0)}.exceptionOrNull(),
+        runCatching{AiEngine.parseGeminiGenerateAnnotations(incident57Alt,140.0,20.0)}.exceptionOrNull())) {
+        check(error is GeminiTimingProblem && error.message!!.contains("#57 (19.0s > 12.5s)"))
+    }
+    pass("reported #57 19.0s > 12.5s reproduced exactly in both native envelopes; no fabricated repair")
     val promptResponse = interaction("""{"text":"Halo","words":[{"word":"Halo","start":0.1,"end":0.4}]}""")
     check(AiEngine.parseGeminiEstimated(promptResponse,60.0,2.0) == listOf(Kata("Halo",60.1,60.4)))
     rejected { AiEngine.parseGeminiEstimated(interaction("""{"text":"Halo"}"""),0.0,2.0) }
@@ -182,6 +209,7 @@ fun main(): Unit = runBlocking {
     val server = HttpServer.create(InetSocketAddress("127.0.0.1",0),0)
     server.executor=pool
     val received = mutableListOf<String>()
+    val repairRequests = mutableListOf<Triple<String,Int,Int>>()
     val moment = """{"moments":[{"start_word":5,"end_word":35,"score":91,"title":"Good","reason":"Hook"}]}"""
     server.createContext("/") { exchange ->
         val path = exchange.requestURI.path; val body = exchange.requestBody.readBytes()
@@ -261,6 +289,24 @@ fun main(): Unit = runBlocking {
                 """{"content":[{"type":"text","text":${JSONObject.quote(moment)}}]}"""
             }
             "/incident/interactions" -> incidentResponse.toString()
+            "/repair/interactions", "/repair/models/gemini-3.5-transcribe:generateContent",
+            "/repair-persistent/interactions", "/repair-persistent/models/gemini-3.5-transcribe:generateContent" -> {
+                val req=JSONObject(String(body))
+                val isAlternate=path.endsWith(":generateContent")
+                val data=if(isAlternate) req.getJSONArray("contents").getJSONObject(0).getJSONArray("parts")
+                    .getJSONObject(0).getJSONObject("inlineData").getString("data")
+                    else req.getJSONArray("input").getJSONObject(0).getString("data")
+                val bytes=java.util.Base64.getDecoder().decode(data)
+                val seconds=(bytes.size-44)/2/16000
+                val marker=ByteBuffer.wrap(bytes,44,2).order(ByteOrder.LITTLE_ENDIAN).short
+                val start=kotlin.math.round(marker.toDouble()/32767*1000).toInt()
+                synchronized(repairRequests) { repairRequests.add(Triple(path,start,seconds)) }
+                if(path.startsWith("/repair-persistent/") || start==140 && seconds>=10) {
+                    if(seconds==20) (if(isAlternate) incident57Alt else incident57).toString()
+                    else (if(isAlternate) alternateEnvelope(org.json.JSONArray(severeInversion))
+                        else interaction("Halo dunia",severeInversion)).toString()
+                } else (if(isAlternate) alternateEnvelope(org.json.JSONArray(annotated)) else nativeResponse).toString()
+            }
             "/adaptive/interactions", "/adaptive-fail/interactions" -> {
                 val request=JSONObject(String(body))
                 val bytes=java.util.Base64.getDecoder().decode(request.getJSONArray("input").getJSONObject(0).getString("data"))
@@ -356,6 +402,56 @@ fun main(): Unit = runBlocking {
         val minRecovered=AiEngine.transcribe(geminiNative.copy(baseUrl="$base/adaptive-fail"),"gemini-asr-key",pcm,"id",dir){}
         check(minRecovered.single().w=="Halo" && received.count{it=="/adaptive-fail/models/gemini-3.5-transcribe:generateContent"}==1)
         pass("native timing repair retries shorter chunks at the same offset, retains valid chunks and bounded alternate endpoint")
+        // Legacy on-disk checkpoint at 140s, from the installed release. Encode unique
+        // source markers to assert actual uploaded windows, not just parser offsets.
+        val repairPcm=dir.resolve("repair-source.f32")
+        java.io.RandomAccessFile(repairPcm,"rw").use { f ->
+            f.setLength(180L*16000*4)
+            for(start in 140..175 step 5) {
+                f.seek(start.toLong()*16000*4)
+                f.write(ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(start/1000f).array())
+            }
+        }
+        fun seedLegacy(route:AiRoute, saveDir:java.io.File):java.io.File {
+            val selected=route.validate(AiTask.TRANSCRIPT)
+            val identity=listOf(selected.id,selected.protocol.name,selected.baseUrl,selected.model,"id",AiEngine.videoDigest(repairPcm)).joinToString("|")
+            val name=java.security.MessageDigest.getInstance("SHA-256").digest(identity.toByteArray()).joinToString(""){"%02x".format(it)}
+            return saveDir.resolve("$name.json").also {
+                atomicText(it, JSONObject().put("version",1).put("offset",140L*16000).put("chunk",20*16000)
+                    .put("alternate",false).put("words",encodeWords(listOf(Kata("prefix",139.0,139.5)))).toString())
+            }
+        }
+        val repairRoute=geminiNative.copy(baseUrl="$base/repair")
+        val repairDir=dir.resolve("repair-checkpoint")
+        val checkFile=seedLegacy(repairRoute,repairDir)
+        val repairPause=runCatching { AiEngine.transcribe(repairRoute,"gemini-asr-key",repairPcm,"id",dir,repairDir) {
+            if(it>=145*100/180) throw AiQuotaPaused("simulated interruption")
+        } }.exceptionOrNull()
+        check(repairPause is AiQuotaPaused)
+        val paused=JSONObject(checkFile.readText())
+        check(paused.getLong("offset")==145L*16000 && paused.getLong("repairEnd")==160L*16000 &&
+            paused.getInt("repairChunk")==5*16000 && paused.getInt("chunk")==20*16000)
+        check(repairRequests.map{it.second to it.third}==listOf(140 to 20,140 to 20,140 to 10,140 to 10,140 to 5))
+        val repaired=AiEngine.transcribe(repairRoute,"gemini-asr-key",repairPcm,"id",dir,repairDir){}
+        check(repairRequests.map{it.second to it.third}==listOf(140 to 20,140 to 20,140 to 10,140 to 10,
+            140 to 5,145 to 5,150 to 5,155 to 5,160 to 20))
+        check(repaired.first()==Kata("prefix",139.0,139.5))
+        check(repaired.drop(1).map{it.a}==listOf(140.1,140.5,145.1,145.5,150.1,150.5,155.1,155.5,160.1,160.5))
+        val completed=JSONObject(checkFile.readText())
+        check(completed.getLong("offset")==180L*16000 && completed.getLong("repairEnd")==0L && completed.getInt("chunk")==20*16000)
+        pass("legacy checkpoint 140s: exact failed 20s and 10s windows, resume at 145s, restore 20s at 160s")
+        val persistentRoute=geminiNative.copy(baseUrl="$base/repair-persistent")
+        val persistentDir=dir.resolve("repair-persistent-checkpoint")
+        val persistentFile=seedLegacy(persistentRoute,persistentDir)
+        val beforePersistent=repairRequests.size
+        val persistentError=runCatching{AiEngine.transcribe(persistentRoute,"gemini-asr-key",repairPcm,"id",dir,persistentDir){}}.exceptionOrNull()
+        check(persistentError is AiProblem && persistentError.message!!.contains("140–145 detik") &&
+            persistentError.message!!.contains("Interactions:") && persistentError.message!!.contains("GenerateContent:"))
+        check(repairRequests.drop(beforePersistent).map{it.second to it.third}==listOf(140 to 20,140 to 20,
+            140 to 10,140 to 10,140 to 5,140 to 5))
+        val failedSaved=JSONObject(persistentFile.readText())
+        check(failedSaved.getLong("offset")==140L*16000 && decodeWords(failedSaved.getJSONArray("words"))==listOf(Kata("prefix",139.0,139.5)))
+        pass("persistent dual-endpoint timing failure stops at 5s with exact range and keeps valid prior transcript")
         val compatRoute=geminiNative.copy(baseUrl="$base/compat")
         val compatPcm=dir.resolve("gemini-180.f32")
         val compatWords=AiEngine.transcribe(compatRoute,"gemini-asr-key",compatPcm,"id",dir){}
@@ -438,9 +534,27 @@ fun main(): Unit = runBlocking {
         val momentPause=runCatching{AiEngine.moments(chat,"chat-key",lengthy,30.0){}}.exceptionOrNull()
         check(momentPause is AiQuotaPaused && received.count{it=="/v1/chat/completions"}==chatBefore+1)
         pass("installed request gate enforces daily limit for real ASR, alternate endpoint, resume, and moment requests")
+        // Same actual rate gate, now pause immediately after both 20s requests
+        // failed, before any 10s request. No retry may exceed the daily budget.
+        val budgetRepairDir=dir.resolve("repair-budget-checkpoint")
+        val budgetRepairFile=seedLegacy(repairRoute,budgetRepairDir)
+        AiRequests.save(geminiNative,AiRateLimits(0,0,5),null)
+        val beforeRepairBudget=repairRequests.size
+        val budgetRepairPause=runCatching{AiEngine.transcribe(repairRoute,"gemini-asr-key",repairPcm,"id",dir,budgetRepairDir){}}.exceptionOrNull()
+        check(budgetRepairPause is AiQuotaPaused && AiRequests.snapshot(geminiNative).dailyUsed==5)
+        check(repairRequests.drop(beforeRepairBudget).map{it.second to it.third}==listOf(140 to 20,140 to 20))
+        val budgetCheckpoint=JSONObject(budgetRepairFile.readText())
+        check(budgetCheckpoint.getLong("offset")==140L*16000 && budgetCheckpoint.getLong("repairEnd")==160L*16000 &&
+            budgetCheckpoint.getInt("repairChunk")==10*16000)
+        AiRequests.save(geminiNative,AiRateLimits(0,0,12),null)
+        val budgetRepaired=AiEngine.transcribe(repairRoute,"gemini-asr-key",repairPcm,"id",dir,budgetRepairDir){}
+        check(budgetRepaired==repaired && AiRequests.snapshot(geminiNative).dailyUsed==12)
+        check(repairRequests.drop(beforeRepairBudget).map{it.second to it.third}==listOf(140 to 20,140 to 20,140 to 10,140 to 10,
+            140 to 5,145 to 5,150 to 5,155 to 5,160 to 20))
+        pass("actual daily quota pause persists planned subwindow before first retry; resumes without repeating rejected requests")
     } finally { server.stop(0); pool.shutdownNow(); dir.deleteRecursively() }
-    check(tests == 26)
-    println("$tests/26 tests passed")
+    check(tests == 30)
+    println("$tests/30 tests passed")
     // Executor has idle worker threads; terminate standalone harness deterministically.
     kotlin.system.exitProcess(0)
 }

@@ -47,7 +47,8 @@ object AiEngine {
     private const val RATE = 16000
     private const val CHUNK = RATE * 300 // 5 min, 9.6 MB WAV for OpenAI-compatible providers
     private const val GEMINI_ASR_CHUNK = RATE * 180 // 3 min: base64 < 8 MB, below 20 MB inline limit
-    private const val GEMINI_MIN_CHUNK = RATE * 20 // bounded retry of malformed native timing
+    private const val GEMINI_COMPAT_CHUNK = RATE * 20 // try alternate endpoint at this size
+    private const val GEMINI_REPAIR_MIN_CHUNK = RATE * 5 // bounded recovery only within a rejected window
     private const val GEMINI_PROMPT_CHUNK = RATE * 60 // 1 min: bound generated word-level JSON size
     suspend fun transcribe(route: AiRoute, key: String, pcm: File, language: String, temp: File, resumeDir:File?=null, progress: (Int) -> Unit): List<Kata> {
         val selected = route.validate(AiTask.TRANSCRIPT)
@@ -65,6 +66,10 @@ object AiEngine {
         val result = mutableListOf<Kata>()
         var offset = 0L
         var nativeCompatibility = false
+        // A severe timing failure in a <=20s window must not force every later
+        // request down to 5s. Keep the normal chunk size and a bounded repair window.
+        var repairEnd = 0L
+        var repairChunk = 0
         val checkpoint=if(resumeDir!=null) withContext(Dispatchers.IO) {
             val identity=listOf(selected.id,selected.protocol.name,selected.baseUrl,selected.model,language,videoDigest(pcm)).joinToString("|")
             val name=MessageDigest.getInstance("SHA-256").digest(identity.toByteArray()).joinToString(""){"%02x".format(it)}
@@ -80,12 +85,28 @@ object AiEngine {
             offset=next; result.addAll(words)
             chunkSize=minOf(chunkSize,saved.getInt("chunk").coerceAtLeast(1))
             nativeCompatibility=saved.optBoolean("alternate")
+            repairEnd=saved.optLong("repairEnd",0L)
+            repairChunk=saved.optInt("repairChunk",0)
+            require((repairEnd==0L && repairChunk==0) ||
+                (selected.isGeminiTranscribe && repairEnd>offset && repairEnd<=total &&
+                 repairEnd-offset<=GEMINI_COMPAT_CHUNK && repairChunk in GEMINI_REPAIR_MIN_CHUNK until GEMINI_COMPAT_CHUNK)) {
+                "Checkpoint transkripsi tidak valid."
+            }
+        }
+        suspend fun saveCheckpoint() {
+            if(checkpoint!=null)withContext(Dispatchers.IO) {
+                atomicText(checkpoint,JSONObject().put("version",1).put("offset",offset).put("chunk",chunkSize)
+                    .put("alternate",nativeCompatibility).put("repairEnd",repairEnd).put("repairChunk",repairChunk)
+                    .put("words",encodeWords(result)).toString())
+            }
         }
         progress((offset*100/total).toInt())
         while (offset < total) {
             currentCoroutineContext().ensureActive()
             chunkSize=AiRequests.audioChunk(selected,chunkSize)
-            val count = minOf(chunkSize.toLong(), total - offset).toInt()
+            val normalCount = minOf(chunkSize.toLong(), total - offset)
+            val count = if(repairEnd>offset) minOf(normalCount,repairEnd-offset,repairChunk.toLong()).toInt()
+                else normalCount.toInt()
             val wav = File.createTempFile("asr-", ".wav", temp)
             try {
                 withContext(Dispatchers.IO) { writeWav(pcm, wav, offset, count) }
@@ -98,15 +119,18 @@ object AiEngine {
                     else try {
                         geminiTranscribe(selected, key, wav, language, chunkOffset, chunkDuration)
                     } catch(e:AiProblem) {
-                        if(!selected.isGeminiTranscribe || !(e.tryGeminiCompatibility || e is GeminiTimingProblem && count <= GEMINI_MIN_CHUNK)) throw e
+                        if(!selected.isGeminiTranscribe || !(e.tryGeminiCompatibility || e is GeminiTimingProblem && count <= GEMINI_COMPAT_CHUNK)) throw e
                         currentCoroutineContext().ensureActive()
                         try {
                             geminiGenerateTranscribe(selected,key,wav,language,chunkOffset,chunkDuration).also { nativeCompatibility=true }
                         } catch(cancel:CancellationException) { throw cancel }
                         catch(quota:AiQuotaPaused) { throw quota }
                         catch(timing:GeminiTimingProblem) {
-                            if(count>GEMINI_MIN_CHUNK) { nativeCompatibility=true; throw timing }
-                            throw AiProblem("Interactions: ${AiDiagnostics.describe(e)}\nGenerateContent: ${AiDiagnostics.describe(timing)}")
+                            // A compatibility rejection is sticky, unlike a timing-only defect.
+                            if(e.tryGeminiCompatibility) nativeCompatibility=true
+                            // Preserve the typed timing failure so the outer recovery loop
+                            // can retry just this range on smaller audio windows.
+                            throw GeminiTimingProblem("Interactions: ${AiDiagnostics.describe(e)}\nGenerateContent: ${AiDiagnostics.describe(timing)}")
                         }
                         catch(other:Exception) { throw AiProblem("Interactions: ${AiDiagnostics.describe(e)}\nGenerateContent: ${AiDiagnostics.describe(other)}") }
                     }
@@ -114,17 +138,26 @@ object AiEngine {
                 }
                 result += chunkWords
                 offset += count
-                if(checkpoint!=null)withContext(Dispatchers.IO) {
-                    atomicText(checkpoint,JSONObject().put("version",1).put("offset",offset).put("chunk",chunkSize)
-                        .put("alternate",nativeCompatibility).put("words",encodeWords(result)).toString())
+                if(repairEnd!=0L && offset>=repairEnd) {
+                    repairEnd=0L
+                    repairChunk=0
                 }
+                saveCheckpoint()
                 progress((offset * 100 / total).toInt())
             } catch(e:CancellationException){throw e}
             catch(e:AiQuotaPaused){throw e}
             catch(e:GeminiTimingProblem) {
-                // Keep all completed chunks; retry only this offset, with a smaller request.
-                if(selected.isGeminiTranscribe && count > GEMINI_MIN_CHUNK) {
-                    chunkSize=maxOf(GEMINI_MIN_CHUNK,count/3)
+                // Preserve valid words and the exact source offset. Use the established
+                // large-chunk reduction first, then a temporary 20 -> 10 -> 5s repair.
+                if(selected.isGeminiTranscribe && count > GEMINI_COMPAT_CHUNK) {
+                    chunkSize=maxOf(GEMINI_COMPAT_CHUNK,count/3)
+                    saveCheckpoint()
+                    continue
+                }
+                if(selected.isGeminiTranscribe && count > GEMINI_REPAIR_MIN_CHUNK) {
+                    if(repairEnd==0L) repairEnd=offset+count
+                    repairChunk=maxOf(GEMINI_REPAIR_MIN_CHUNK,count/2)
+                    saveCheckpoint()
                     continue
                 }
                 throw AiProblem("Bagian audio ${offset/RATE}–${(offset+count)/RATE} detik: ${AiDiagnostics.describe(e)}")
