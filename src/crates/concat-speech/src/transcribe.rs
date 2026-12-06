@@ -1416,7 +1416,7 @@ impl Transcriber {
 /// `path`'s sound from `start` for `window` seconds (to its end with
 /// none), from audio stream `stream` (`None`, the first), as 16 kHz mono
 /// floats: what every recogniser hears.
-pub(crate) fn read_16k(
+pub fn read_16k(
     path: &str,
     start: f64,
     window: Option<f64>,

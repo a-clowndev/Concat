@@ -111,6 +111,11 @@ internal data class AutoClipState(
     val target: Double = 30.0,
     val limit: Int = 3,
     val error: String? = null,
+    val transcriptProvider: String = "Local speech",
+    val momentProvider: String = "Local",
+    val speechModel: String = "",
+    val language: String = "auto",
+    val resumeToken: String = "",
 ) {
     fun added(moment: MomentCandidate, existing: Set<String>) = receipts[moment.id]?.let { it in existing } == true
 }
@@ -136,6 +141,8 @@ internal class AutoClipReviewStore(private val file: File) {
         put("source.offset", source.offset); put("source.length", source.length)
         put("source.path", source.path); put("source.total", source.total)
         put("target", state.target); put("limit", state.limit)
+        put("transcriptProvider", state.transcriptProvider); put("momentProvider", state.momentProvider)
+        put("speechModel", state.speechModel); put("language", state.language); put("resumeToken", state.resumeToken)
         put("lines", state.lines.size)
         state.lines.forEachIndexed { i, line ->
             put("line.$i.start", line.start); put("line.$i.end", line.end); put("line.$i.text", line.text)
@@ -207,7 +214,11 @@ internal class AutoClipReviewStore(private val file: File) {
         }
         require(pending.all { it.id in candidates.map { c -> c.id } })
         return AutoClipState(source = source, lines = lines, candidates = candidates, trims = trims,
-            receipts = receipts, pending = pending, target = target, limit = limit)
+            receipts = receipts, pending = pending, target = target, limit = limit,
+            transcriptProvider = p.getProperty("transcriptProvider", "Local speech"),
+            momentProvider = p.getProperty("momentProvider", "Local"),
+            speechModel = p.getProperty("speechModel", ""), language = p.getProperty("language", "auto"),
+            resumeToken = p.getProperty("resumeToken", "").takeIf { it.matches(Regex("[A-Za-z0-9-]{0,80}")) } ?: "")
     }
 
     companion object { private const val MAX_BYTES = 32L * 1024 * 1024 }

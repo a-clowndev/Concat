@@ -242,6 +242,22 @@ pub enum Request {
         #[serde(default)]
         language: Option<String>,
     },
+    /// Writes a bounded clip-relative audio window as little-endian float32,
+    /// mono 16 kHz PCM, using the same decoder as local transcription.
+    /// The caller owns the file and may concatenate adjacent windows.
+    #[serde(rename = "captions.audioChunk")]
+    CaptionsAudioChunk {
+        /// Open project folder.
+        path: String,
+        /// Clip whose original audio stream is heard.
+        clip_id: String,
+        /// Clip-relative source seconds.
+        from: f64,
+        /// Window length, at most 60 seconds.
+        duration: f64,
+        /// Writable destination PCM file.
+        output: String,
+    },
     /// Puts heard words on the timeline as captions over their clip, each
     /// a title where it was said, its words timed: one undo step. Where
     /// the segments carry their words, the words are laid into captions

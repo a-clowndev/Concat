@@ -21,6 +21,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import app.concat.editor.api.*
+import app.concat.editor.ai.providers.AiEngine
+import app.concat.editor.ai.providers.AiTask
+import app.concat.editor.ai.providers.AiWaitContext
+import app.concat.editor.ai.providers.AiDiagnostics
+import app.concat.editor.ai.providers.AiQuotaPaused
+import app.concat.editor.ai.providers.Kata
+import app.concat.editor.ai.providers.runAiPlan
 import app.concat.editor.concat
 import app.concat.editor.media.StripKey
 import app.concat.editor.ui.theme.ConcatColors
@@ -28,6 +35,10 @@ import app.concat.editor.ui.theme.ConcatType
 import app.concat.editor.ui.components.ToolPanel
 import app.concat.editor.ui.timecode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -39,6 +50,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
+import java.util.UUID
 
 internal fun AutoClipSource.matches(view: ProjectView) = AutoClipSource.capture(view, clip) == this
 
@@ -58,12 +70,16 @@ private fun ProjectView.reviewClips() = clips.filter { it.kind == ClipKind.Video
 
 internal class AutoClipViewModel(application: Application, private val path: String) : AndroidViewModel(application) {
     private val api = application.concat.api
+    private val ai = application.concat.aiSettings
+    private val remoteRoot = File(application.filesDir, "auto-clip-remote")
+    private val workRoot = File(application.cacheDir, "auto-clip-remote")
     private val store = AutoClipReviewStore(File(File(application.filesDir, "auto-clip-reviews"),
         MessageDigest.getInstance("SHA-256").digest(File(path).absolutePath.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it.toInt() and 255) } + ".properties"))
     private val disk = Mutex()
     val state = MutableStateFlow(AutoClipState(running = true, stage = "Loading review"))
     private val tracker = JobTracker("captions", ::event)
+    private var remoteJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -96,7 +112,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
             "captions.done" -> {
                 tracker.stop()
                 val lines = CaptionSegment.list(value.optJSONArray("segments")).map { SpeechLine(it.start, it.end, it.text) }
-                state.update { it.copy(running = false, lines = lines, error = if (lines.isEmpty()) "No speech found." else null) }
+                state.update { it.copy(running = false, lines = lines, transcriptProvider = "Local speech", error = if (lines.isEmpty()) "No speech found." else null) }
                 persistReview()
             }
             "captions.failed" -> {
@@ -107,29 +123,111 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         }
     }
 
-    fun start(source: AutoClipSource, model: String, language: String?) {
+    fun start(source: AutoClipSource, model: String?, language: String?) {
         if (state.value.running || state.value.pending.isNotEmpty()) return
-        state.value = AutoClipState(source, running = true, stage = "Transcribing")
+        state.value = AutoClipState(source, running = true, stage = "Transcribing",
+            speechModel = model.orEmpty(), language = language ?: "auto", resumeToken = UUID.randomUUID().toString())
+        runTranscription()
+    }
+
+    fun resumeTranscription() {
+        val before = state.value
+        if (before.running || before.source == null || before.lines.isNotEmpty() || before.pending.isNotEmpty()) return
+        state.update { it.copy(running = true, stage = "Transcribing", progress = 0f, error = null,
+            resumeToken = it.resumeToken.ifBlank { UUID.randomUUID().toString() }) }
+        runTranscription()
+    }
+
+    private suspend fun startNative(snapshot: AutoClipState, source: AutoClipSource) {
+        require(snapshot.speechModel.isNotBlank()) { "Download a local speech model or configure remote ASR." }
+        check(source.matches(api.get(path))) { "Source changed. Select it again." }
         tracker.expect()
-        viewModelScope.launch {
+        withContext(NonCancellable) {
+            tracker.start(api.captionsTranscribe(path, source.clip, snapshot.speechModel,
+                snapshot.language.takeUnless { it == "auto" }))
+        }
+    }
+
+    /** The same source stream/window as native Whisper, not an arbitrary media upload. */
+    private suspend fun remoteAudio(source: AutoClipSource, snapshot: AutoClipState,
+        plan: app.concat.editor.ai.providers.AiPlan): app.concat.editor.ai.providers.AiResult<List<SpeechLine>> {
+        require(source.length <= 3600.0) { "Remote ASR supports up to one hour per source clip." }
+        val work = withContext(Dispatchers.IO) {
+            workRoot.mkdirs()
+            java.nio.file.Files.createTempDirectory(workRoot.toPath(), "audio-").toFile()
+        }
+        val pcm = File(work, "source.pcm")
+        val chunk = File(work, "chunk.pcm")
+        val resume = File(remoteRoot, snapshot.resumeToken)
+        try {
+            withContext(Dispatchers.IO) {
+                pcm.outputStream().buffered().use { output ->
+                    var from = 0.0
+                    while (from < source.length - 0.00001) {
+                        currentCoroutineContext().ensureActive()
+                        check(source.matches(api.get(path))) { "Source changed during audio decode." }
+                        val count = minOf(60.0, source.length - from)
+                        api.captionsAudioChunk(path, source.clip, from, count, chunk.absolutePath)
+                        check(chunk.length() == kotlin.math.round(count * 16000).toLong() * 4) { "Incomplete decoded audio window." }
+                        chunk.inputStream().use { it.copyTo(output) }
+                        from += count
+                        state.update { it.copy(stage = "Decoding source audio", progress = (from / source.length).toFloat()) }
+                    }
+                }
+                check(pcm.length() > 0)
+                resume.mkdirs()
+            }
+            return withContext(AiWaitContext { stage -> state.update { it.copy(stage = stage) } }) {
+                runAiPlan(plan.copy(fallbackLocal = false), "Local speech",
+                    local = { error("Remote plan required.") },
+                    onAttempt = { label -> state.update { it.copy(stage = label, progress = 0f) } },
+                    remote = { route ->
+                        AiEngine.transcribe(route, ai.key(route), pcm, snapshot.language, work, resume) { progress ->
+                            state.update { it.copy(progress = progress / 100f) }
+                        }.map { SpeechLine(it.a, it.b, it.w) }
+                    })
+            }
+        } finally { withContext(NonCancellable + Dispatchers.IO) { work.deleteRecursively() } }
+    }
+
+    private fun runTranscription() {
+        val snapshot = state.value
+        val source = snapshot.source ?: return
+        remoteJob = viewModelScope.launch {
             try {
                 check(source.matches(api.get(path))) { "Source changed. Select it again." }
                 checkpoint()
-                tracker.start(api.captionsTranscribe(path, source.clip, model, language))
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
+                val plan = ai.plan(AiTask.TRANSCRIPT)
+                if (!plan.remote) { startNative(snapshot, source); return@launch }
+                val result = try { remoteAudio(source, snapshot, plan) }
+                catch (e: CancellationException) { throw e }
+                catch (e: AiQuotaPaused) { throw e }
+                catch (e: Exception) {
+                    if (!plan.fallbackLocal) throw e
+                    state.update { it.copy(stage = "Local fallback") }
+                    startNative(snapshot, source)
+                    return@launch
+                }
+                state.update { it.copy(running = false, lines = result.value, transcriptProvider = result.source,
+                    error = if (result.value.isEmpty()) "No speech found." else null) }
+                checkpoint()
+                withContext(Dispatchers.IO) { File(remoteRoot, snapshot.resumeToken).deleteRecursively() }
+            } catch (e: CancellationException) {
+                val job = tracker.job
                 tracker.stop()
-                state.update { it.copy(running = false, error = e.message ?: "Transcription could not start.") }
+                if (job != null) withContext(NonCancellable) { runCatching { api.captionsCancel(job) } }
+                state.update { it.copy(running = false, error = "Transcription cancelled. Resume to retry.") }
+                throw e
+            } catch (e: Exception) {
+                tracker.stop()
+                state.update { it.copy(running = false, error = AiDiagnostics.describe(e)) }
             }
         }
     }
 
     fun cancel() {
-        val id = tracker.job
-        if (id == null) {
-            state.update { it.copy(error = "Waiting for transcription to start. Try Cancel again.") }
-            return
-        }
+        if (remoteJob?.isActive == true) { remoteJob?.cancel(); return }
+        val id = tracker.job ?: return
         viewModelScope.launch {
             try { api.captionsCancel(id) }
             catch (e: CancellationException) { throw e }
@@ -142,18 +240,37 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         val source = before.source ?: return
         if (before.running || before.lines.isEmpty() || before.pending.isNotEmpty()) return
         state.update { it.copy(running = true, stage = "Ranking moments", progress = 0f, error = null) }
-        viewModelScope.launch {
+        remoteJob = viewModelScope.launch {
             try {
                 check(source.matches(api.get(path))) { "Source changed. Start a new analysis." }
-                val result = withContext(Dispatchers.Default) { findMoments(before.lines, source.length, target, count) }
-                val ids = result.map { it.id }.toSet()
-                state.update { it.copy(running = false, candidates = result,
+                val plan = ai.plan(AiTask.MOMENT)
+                val result = withContext(AiWaitContext { stage -> state.update { it.copy(stage = stage) } }) {
+                    runAiPlan(plan, "Local",
+                        local = { withContext(Dispatchers.Default) { findMoments(before.lines, source.length, target, count) } },
+                        onAttempt = { label -> state.update { it.copy(stage = label, progress = 0f) } },
+                        remote = { route ->
+                            val lines = before.lines.filter { it.text.isNotBlank() }
+                            require(lines.isNotEmpty() && lines.all { it.start.isFinite() && it.end.isFinite() &&
+                                it.start >= 0 && it.end >= it.start && it.end <= source.length + 0.001 } &&
+                                lines.zipWithNext().all { (a,b) -> b.start >= a.start && b.end >= a.end }) {
+                                "Invalid transcript timing; transcribe again."
+                            }
+                            AiEngine.moments(route, ai.key(route), lines.map { Kata(it.text, it.start, it.end) },
+                                target, plan.customPrompt, count) { progress ->
+                                state.update { it.copy(progress = progress / 100f) }
+                            }.map { MomentCandidate(it.a, it.b, it.teks, it.skor, it.judul, it.alasan) }
+                                .filter { it.end <= source.length + 0.001 }
+                        })
+                }
+                val ids = result.value.map { it.id }.toSet()
+                state.update { it.copy(running = false, candidates = result.value, momentProvider = result.source,
                     trims = it.trims.filterKeys { key -> key in ids }, target = target, limit = count,
-                    error = if (result.isEmpty()) "No moments match this duration. Try a shorter target." else null) }
+                    error = if (result.value.isEmpty()) "No moments match this duration. Try a shorter target." else null) }
                 checkpoint()
-            } catch (e: CancellationException) { throw e }
-            catch (e: Exception) {
-                state.update { it.copy(running = false, error = e.message ?: "Could not rank or save moments.") }
+            } catch (e: CancellationException) {
+                state.update { it.copy(running = false, error = "Ranking cancelled.") }; throw e
+            } catch (e: Exception) {
+                state.update { it.copy(running = false, error = AiDiagnostics.describe(e)) }
             }
         }
     }
@@ -167,8 +284,10 @@ internal class AutoClipViewModel(application: Application, private val path: Str
 
     fun reset() {
         if (state.value.running || state.value.pending.isNotEmpty()) return
+        val token = state.value.resumeToken
         state.value = AutoClipState()
         persistReview()
+        if (token.isNotBlank()) viewModelScope.launch(Dispatchers.IO) { File(remoteRoot, token).deleteRecursively() }
     }
 
     /** Called only after the actual project is open. No guesses from a stale UI. */
@@ -267,7 +386,10 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
     val busy = state.running || editing.busy
     val needsRecovery = state.pending.isNotEmpty()
     val canReview = !busy && !needsRecovery && sourceValid
-    val media = LocalContext.current.applicationContext.concat.media
+    val app = LocalContext.current.applicationContext.concat
+    val media = app.media
+    val transcriptPlan = remember { app.aiSettings.plan(AiTask.TRANSCRIPT) }
+    val momentPlan = remember { app.aiSettings.plan(AiTask.MOMENT) }
     LaunchedEffect(Unit) { store.refresh() }
     DisposableEffect(editor) { onDispose { editor.stopMomentPreview(); model.persistReview() } }
     LaunchedEffect(clips, preferred, source) {
@@ -297,7 +419,12 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                         Text(clip.name.ifBlank { "Video" } + " · " + timecode(clip.duration, view?.fps ?: 30.0))
                     }
                 }
-                Text("Local speech model", style = ConcatType.heading)
+                if (transcriptPlan.remote) {
+                    Text("Remote ASR · " + transcriptPlan.routes.filter { it.enabled }.joinToString { it.label }.ifBlank { "No active route" },
+                        color = ConcatColors.accent, style = ConcatType.label)
+                    Text("Audio will be sent to your configured provider.", color = ConcatColors.fgMuted)
+                }
+                Text(if (transcriptPlan.remote) "Local speech model (fallback)" else "Local speech model", style = ConcatType.heading)
                 models.info.transcribers.forEach { item ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         RadioButton(speechModel == item.id, { speechModel = item.id }, enabled = item.downloaded && !busy)
@@ -311,8 +438,8 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                         FilterChip(language == code, { language = code }, label = { Text(label) }, enabled = !busy)
                     }
                 }
-                Button(onClick = { if (pick != null && speechModel != null) model.start(pick, speechModel!!, language) },
-                    enabled = !busy && pick != null && models.info.transcribers.any { it.id == speechModel && it.downloaded },
+                Button(onClick = { if (pick != null) model.start(pick, speechModel, language) },
+                    enabled = !busy && pick != null && (transcriptPlan.remote && transcriptPlan.routes.any { it.enabled } || models.info.transcribers.any { it.id == speechModel && it.downloaded }),
                     modifier = Modifier.fillMaxWidth()) { Text("Transcribe video") }
             } else {
                 if (state.running) {
@@ -321,7 +448,9 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                         LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     } else {
                         LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth())
-                        if (state.lines.isEmpty()) TextButton(onClick = model::cancel) { Text("Cancel") }
+                    }
+                    if (state.stage !in listOf("Adding moments", "Recovering last append", "Loading review")) {
+                        TextButton(onClick = model::cancel) { Text("Cancel") }
                     }
                 } else {
                     if (!sourceValid) Text("The original source clip was changed or removed. Restore it with Undo or start a new analysis.", color = ConcatColors.warn)
@@ -330,8 +459,12 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                         OutlinedButton(onClick = { view?.let { model.reconcile(editor, it) } },
                             enabled = view?.timelineId == source.timeline && !editing.busy) { Text("Retry recovery") }
                     } else if (state.lines.isEmpty()) {
-                        Text("No completed transcript is available. Start a new analysis to retry.", color = ConcatColors.fgMuted)
+                        Text("No completed transcript is available.", color = ConcatColors.fgMuted)
+                        Button(onClick = model::resumeTranscription, enabled = canReview) { Text("Resume transcription") }
                     } else {
+                        if (state.transcriptProvider.isNotBlank()) Text("Transcript · ${state.transcriptProvider}", color = ConcatColors.fgMuted)
+                        Text(if (momentPlan.remote) "Remote ranking · " + momentPlan.routes.filter { it.enabled }.joinToString { it.label }.ifBlank { "No active route" } else "Local ranking",
+                            color = ConcatColors.fgMuted, style = ConcatType.label)
                         Text("Target duration", style = ConcatType.heading)
                         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -346,7 +479,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                     }
                     if (state.candidates.isNotEmpty()) {
                         Text("Review moments · ${selected.size} selected", style = ConcatType.heading)
-                        Text("Local rank is a heuristic, not a prediction of views.", color = ConcatColors.fgMuted, style = ConcatType.label)
+                        Text("${state.momentProvider.ifBlank { "Local" }} ranking · Scores are estimates, not predictions of views.", color = ConcatColors.fgMuted, style = ConcatType.label)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(1, 3, 6).forEach { limit ->
                                 TextButton(onClick = { checked = available.take(limit).map { it.id }.toSet() },
@@ -387,7 +520,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Text(moment.title.ifBlank { "Moment ${index + 1}" },
                                             color = ConcatColors.fg, style = ConcatType.heading)
-                                        Text(if (added) "Added to timeline" else "Local rank ${moment.score}",
+                                        Text(if (added) "Added to timeline" else "Score ${moment.score}",
                                             color = if (added) ConcatColors.green else ConcatColors.accent, style = ConcatType.label)
                                         Text("%.1f–%.1f s · %.1f s".format(actual.start, actual.end, actual.end - actual.start),
                                             color = ConcatColors.fgMuted, style = ConcatType.label)

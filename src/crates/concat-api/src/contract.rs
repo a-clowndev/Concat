@@ -80,7 +80,7 @@ fn reply_schema(method: &str, generator: &mut SchemaGenerator) -> Option<Value> 
         | "clips.freeze"
         | "clips.replace"
         | "clips.useReversed" => of::<EditorView>(generator),
-        "project.close" | "project.save" | "export.cancel" | "captions.cancel"
+        "project.close" | "project.save" | "export.cancel" | "captions.cancel" | "captions.audioChunk"
         | "models.delete" | "speech.cancel" | "reverse.cancel" => of::<Done>(generator),
         "project.list" => of::<Vec<ProjectInfo>>(generator),
         "project.document" => json!({

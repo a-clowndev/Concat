@@ -536,6 +536,10 @@ impl Api {
             } => Ok(Reply::Started(
                 self.transcribe(&path, &clip_id, model, language)?,
             )),
+            Request::CaptionsAudioChunk { path, clip_id, from, duration, output } => {
+                self.caption_audio_chunk(&path, &clip_id, from, duration, &output)?;
+                Ok(Reply::Done(Done {}))
+            }
             Request::CaptionsPlace {
                 path,
                 clip_id,
@@ -1195,6 +1199,38 @@ impl Api {
         self.sessions
             .get(&key_of(path))
             .ok_or_else(|| not_open(path))
+    }
+
+    /// A small source window for remote transcription. Audio is decoded
+    /// locally; the API never transmits content or credentials.
+    fn caption_audio_chunk(
+        &self, path: &str, clip_id: &str, from: f64, duration: f64, output: &str,
+    ) -> Result<(), ApiError> {
+        use std::io::Write;
+        self.writable(output)?;
+        let session = self.session(path)?;
+        let clip = facts(&session.document(), clip_id)?;
+        if !from.is_finite() || !duration.is_finite() || from < 0.0 || duration <= 0.0
+            || duration > 60.0 || clip.speed != 1.0 || from + duration > clip.duration + 0.001
+        {
+            return Err(ApiError::invalid("invalid normal-speed audio window"));
+        }
+        let media = clip.media.as_ref().ok_or_else(|| ApiError::invalid("clip has no audio file"))?;
+        let mut samples = concat_speech::transcribe::read_16k(
+            &media.path, clip.source_start + from, Some(duration), clip.stream,
+        ).map_err(ApiError::failed)?;
+        // Maintain source time across chunks, including a short audio tail.
+        let count = (duration * 16_000.0).round() as usize;
+        if count == 0 {
+            return Err(ApiError::invalid("audio window is shorter than a sample"));
+        }
+        samples.resize(count, 0.0);
+        let mut file = std::io::BufWriter::new(std::fs::File::create(output).map_err(|error| ApiError::failed(error.to_string()))?);
+        for sample in samples {
+            file.write_all(&sample.to_le_bytes()).map_err(|error| ApiError::failed(error.to_string()))?;
+        }
+        file.flush().map_err(|error| ApiError::failed(error.to_string()))?;
+        Ok(())
     }
 
     /// [`Request::CaptionsTranscribe`]: the clip's sound heard on the

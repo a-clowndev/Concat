@@ -213,6 +213,11 @@ class ConcatApi(val engine: EngineBridge) {
 
     // -- captions --
 
+    /** Local bounded audio decode, same source and stream as native Whisper. */
+    suspend fun captionsAudioChunk(path: String, clipId: String, from: Double, duration: Double, output: String) =
+        request(method("captions.audioChunk").put("path", path).put("clipId", clipId)
+            .put("from", from).put("duration", duration).put("output", output))
+
     /** Starts hearing [clipId]; the job's name. Its words come in `captions.done`. */
     suspend fun captionsTranscribe(path: String, clipId: String, model: String, language: String?): String {
         val request = method("captions.transcribe").put("path", path).put("clipId", clipId).put("model", model)

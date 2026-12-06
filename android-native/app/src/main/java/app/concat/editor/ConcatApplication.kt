@@ -6,6 +6,7 @@ package app.concat.editor
 import android.app.Application
 import android.content.Context
 import app.concat.editor.api.ConcatApi
+import app.concat.editor.ai.providers.AiSettings
 import app.concat.editor.engine.EngineBridge
 import app.concat.editor.engine.EngineFactory
 import app.concat.editor.export.ExportManager
@@ -30,6 +31,7 @@ class ConcatApplication : Application() {
     val engineFailure: Throwable? get() = engine.exceptionOrNull()
 
     val api: ConcatApi by lazy { ConcatApi(engine.getOrThrow()) }
+    val aiSettings: AiSettings by lazy { AiSettings(this) }
     val exports: ExportManager by lazy { ExportManager(this, api, scope) }
     val models: ModelStore by lazy { ModelStore(this, api, scope) }
     /** The timeline's filmstrips and waveforms, cached in memory. */

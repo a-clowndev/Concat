@@ -138,6 +138,17 @@ jobs:
           java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.MomentFinderTestKt
           java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.AutoClipRangesTestKt
           java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.AutoClipReviewTestKt
+      - name: AI provider protocol and quota tests
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl --fail --silent --show-error --location --retry 3 https://repo.maven.apache.org/maven2/org/json/json/20250517/json-20250517.jar -o "$tmp/json.jar"
+          echo "3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796  $tmp/json.jar" | sha256sum -c -
+          kotlin_lib="$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib"
+          cp="$tmp/json.jar:$kotlin_lib/kotlinx-coroutines-core-jvm.jar"
+          kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/ai/providers/{AiConfig,AiHttp,AiDiagnostics,AiEngine,AiRateGate,AiTypes}.kt android-native/tests/{AiEngineTest,AiRateTest}.kt -include-runtime -d "$tmp/tests.jar"
+          java -cp "$tmp/tests.jar:$cp" app.concat.editor.ai.providers.AiEngineTestKt
+          java -cp "$tmp/tests.jar:$cp" app.concat.editor.ai.providers.AiRateTestKt
       - name: Read the version
         id: version
         run: |
