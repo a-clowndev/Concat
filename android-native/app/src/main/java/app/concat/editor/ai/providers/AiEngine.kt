@@ -17,6 +17,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 
 data class AiResult<T>(val value: T, val source: String, val remote: Boolean, val route: AiRoute? = null)
 
@@ -411,7 +412,7 @@ Rentang indeks sah: $start hingga ${end-1}.
 Preferensi editorial pengguna (jika ada, tetap ikuti schema dan batas indeks): $customPrompt.
 ${strategy.editorial() + """
 Optional JSON fields per moment: "post_caption": "text", "hashtags": ["tag1","tag2","tag3"], "edit_advice": "pacing/zoom/SFX/B-roll", "cut_middle":{"start_word":4,"end_word":6}, "hook_reorder":{"start_word":8,"end_word":9}. Use absolute transcript indices only. Optional edits are suggestions, not applied automatically. Never invent dialogue or timing."""}"""
-            val content = chat(route, key, instruction, transcript)
+            val content = chat(route, key, instruction, transcript, momentSchema())
             candidates += parseMoments(content, words, start, end, duration, strategy)
             progress(end * 100 / words.size)
             if (end == words.size) break
@@ -429,9 +430,66 @@ Optional JSON fields per moment: "post_caption": "text", "hashtags": ["tag1","ta
         return selected
     }
 
-    suspend fun chat(route: AiRoute, key: String, instruction: String, transcript: String): String {
-        route.validate(AiTask.MOMENT)
-        return AiRequests.request(route,(instruction+transcript).toByteArray(Charsets.UTF_8).size+512) { when (route.protocol) {
+    // The diagnostic and ranking call the same transport and validate their actual JSON contract.
+    suspend fun testMoment(route: AiRoute, key: String) {
+        val schema = JSONObject("""{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}""")
+        val text = chat(route, key, "Return only JSON: {\"ok\":true}", "Example transcript: Hello from Concat.", schema)
+        if (parseChatObject(text).opt("ok") != true)
+            throw AiProblem("Tes AI tidak mengembalikan boolean ok=true.")
+    }
+
+    private fun momentSchema() = JSONObject("""
+        {"type":"object","properties":{"moments":{"type":"array","items":{"type":"object","properties":{
+          "start_word":{"type":"integer"},"end_word":{"type":"integer"},"score":{"type":"integer"},
+          "title":{"type":"string"},"reason":{"type":"string"},"post_caption":{"type":"string"},
+          "hashtags":{"type":"array","items":{"type":"string"}},"edit_advice":{"type":"string"},
+          "cut_middle":{"type":"object","properties":{"start_word":{"type":"integer"},"end_word":{"type":"integer"}},"required":["start_word","end_word"]},
+          "hook_reorder":{"type":"object","properties":{"start_word":{"type":"integer"},"end_word":{"type":"integer"}},"required":["start_word","end_word"]}
+        },"required":["start_word","end_word","score","title","reason"]}}},"required":["moments"]}
+    """.trimIndent())
+
+    private fun parseChatObject(raw: String): JSONObject {
+        val cleaned = raw.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+        return try {
+            val parser = JSONTokener(cleaned)
+            val value = parser.nextValue()
+            if (value !is JSONObject || parser.nextClean() != '\u0000') throw AiProblem("AI mengembalikan JSON yang bukan objek tunggal.")
+            value
+        } catch (e: AiProblem) { throw e }
+        catch (_: org.json.JSONException) { throw AiProblem("AI mengembalikan JSON tidak valid atau terpotong.") }
+    }
+
+    // Only fixed messages: never expose arbitrary server text, prompts, API keys or transcripts.
+    internal fun geminiChatText(response: JSONObject): String {
+        val block = response.optJSONObject("promptFeedback")?.optString("blockReason").orEmpty()
+        if (block.isNotBlank() && block != "BLOCK_REASON_UNSPECIFIED")
+            throw AiProblem("Gemini memblokir input sebelum menghasilkan respons.")
+        val candidate = response.optJSONArray("candidates")?.optJSONObject(0)
+            ?: throw AiProblem("Gemini tidak mengembalikan kandidat respons.")
+        when (candidate.optString("finishReason")) {
+            "", "STOP" -> Unit // Legacy compatible endpoints sometimes omit finishReason.
+            "MAX_TOKENS" -> throw AiProblem("Gemini berhenti karena batas output token (MAX_TOKENS).")
+            "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY" ->
+                throw AiProblem("Gemini memblokir respons karena kebijakan konten.")
+            else -> throw AiProblem("Gemini berhenti sebelum respons selesai.")
+        }
+        val parts = candidate.optJSONObject("content")?.optJSONArray("parts")
+            ?: throw AiProblem("Gemini tidak mengembalikan bagian teks respons.")
+        val text = (0 until parts.length()).mapNotNull { parts.optJSONObject(it) }
+            .filterNot { it.optBoolean("thought") }
+            .mapNotNull { it.opt("text") as? String }.joinToString("")
+        if (text.isBlank()) throw AiProblem("Gemini tidak mengembalikan teks final (hanya thinking atau respons kosong).")
+        return text
+    }
+
+    suspend fun chat(route: AiRoute, key: String, instruction: String, transcript: String, schema: JSONObject? = null): String {
+        val selected = route.validate(AiTask.MOMENT)
+        // 3.8 Flash supports the current per-modality response format. Preserve the
+        // legacy generationConfig for other models and compatible endpoints.
+        val structuredFlash = selected.protocol == AiProtocol.GEMINI &&
+            selected.model.removePrefix("models/") == "gemini-3.8-flash" && schema != null
+        val schemaBytes = if (structuredFlash) schema.toString().toByteArray(Charsets.UTF_8).size else 0
+        return AiRequests.request(selected,(instruction+transcript).toByteArray(Charsets.UTF_8).size+512+schemaBytes) { when (selected.protocol) {
             AiProtocol.OPENAI -> {
                 val messages = JSONArray().put(JSONObject().put("role", "system").put("content", instruction))
                     .put(JSONObject().put("role", "user").put("content", transcript))
@@ -440,12 +498,14 @@ Optional JSON fields per moment: "post_caption": "text", "hashtags": ["tag1","ta
                 r.getJSONArray("choices").getJSONObject(0).getJSONObject("message").getString("content")
             }
             AiProtocol.GEMINI -> {
-                val r = AiHttp.json(route.endpoint("models/${route.model.removePrefix("models/")}:generateContent"), mapOf("x-goog-api-key" to key),
+                val config = if (structuredFlash) JSONObject().put("responseFormat", JSONObject().put("text",
+                    JSONObject().put("mimeType", "APPLICATION_JSON").put("schema", schema)))
+                    else JSONObject().put("responseMimeType", "application/json")
+                val r = AiHttp.json(selected.endpoint("models/${selected.model.removePrefix("models/")}:generateContent"), mapOf("x-goog-api-key" to key),
                     JSONObject().put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", instruction))))
                         .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", JSONArray().put(JSONObject().put("text", transcript)))))
-                        .put("generationConfig", JSONObject().put("responseMimeType", "application/json")))
-                val parts = r.getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
-                (0 until parts.length()).map { parts.getJSONObject(it) }.filterNot { it.optBoolean("thought") }.joinToString("") { it.optString("text") }
+                        .put("generationConfig", config))
+                geminiChatText(r)
             }
             AiProtocol.ANTHROPIC -> {
                 val r = AiHttp.json(route.endpoint("messages"), mapOf("x-api-key" to key, "anthropic-version" to "2023-06-01"),
@@ -458,8 +518,8 @@ Optional JSON fields per moment: "post_caption": "text", "hashtags": ["tag1","ta
     }
 
     fun parseMoments(raw: String, words: List<Kata>, from: Int, until: Int, duration: Double, strategy: MomentStrategy = MomentStrategy()): List<Momen> {
-        val cleaned = raw.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-        val array = JSONObject(cleaned).getJSONArray("moments")
+        val array = parseChatObject(raw).optJSONArray("moments")
+            ?: throw AiProblem("AI tidak mengembalikan array moments yang valid.")
         val result = mutableListOf<Momen>()
         val minDuration = strategy.minSeconds.takeIf { it > 0 }?.toDouble()
             ?: minOf(duration * 0.6, words[until - 1].b - words[from].a)

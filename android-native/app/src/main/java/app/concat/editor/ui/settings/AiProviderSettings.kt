@@ -164,10 +164,7 @@ internal fun AiProviderSettings() {
                         message = "Testing ${route.label}…"
                         withContext(AiWaitContext { message = it }) {
                             if (action.task == AiTask.MOMENT) {
-                                val result = AiEngine.chat(route, key, "Return only JSON: {\"ok\":true}", "Example transcript: Hello from Concat.")
-                                check(org.json.JSONObject(result.trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()).optBoolean("ok")) {
-                                    "Provider did not return the requested JSON."
-                                }
+                                AiEngine.testMoment(route, key)
                             } else {
                                 val dir = withContext(Dispatchers.IO) { File(context.cacheDir, "ai-test").apply { mkdirs() } }
                                 val pcm = withContext(Dispatchers.IO) {

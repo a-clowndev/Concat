@@ -134,6 +134,31 @@ fun main(): Unit = runBlocking {
     check(m.size == 1 && m[0].a == 5.0 && m[0].b == 35.8 && m[0].teks.startsWith("word5") && m[0].teks.endsWith("word35"))
     rejected { AiEngine.parseMoments("not json",timeline,0,timeline.size,30.0) }
     pass("grounded AI moment indices and duration/score bounds")
+    fun geminiEnvelope(text: String, finish: String = "STOP") = JSONObject()
+        .put("candidates", org.json.JSONArray().put(JSONObject().put("finishReason", finish)
+            .put("content", JSONObject().put("parts", org.json.JSONArray()
+                .put(JSONObject().put("thought",true).put("text","PRIVATE_THOUGHT"))
+                .put(JSONObject().put("text",text.take(4)))
+                .put(JSONObject().put("text",text.drop(4)))))))
+    check(AiEngine.geminiChatText(geminiEnvelope(json)) == json)
+    fun diagnostic(response: JSONObject, fragment:String) {
+        val failure = runCatching { AiEngine.geminiChatText(response) }.exceptionOrNull()
+        check(failure is AiProblem)
+        val safe = AiDiagnostics.describe(failure)
+        check(fragment in safe && "PRIVATE_THOUGHT" !in safe && "PRIVATE_CODE" !in safe)
+    }
+    diagnostic(JSONObject("""{"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"PRIVATE_CODE"}}"""), "memblokir input")
+    diagnostic(JSONObject("""{"candidates":[]}"""), "kandidat")
+    diagnostic(geminiEnvelope(json,"MAX_TOKENS"),"MAX_TOKENS")
+    diagnostic(geminiEnvelope(json,"SAFETY"),"kebijakan konten")
+    diagnostic(geminiEnvelope(json,"PRIVATE_CODE"),"sebelum respons selesai")
+    diagnostic(geminiEnvelope(""),"teks final")
+    for (bad in listOf("not json", "{", """{"moments":{}}""", json+" trailing", "[]")) {
+        val error = runCatching { AiEngine.parseMoments(bad,timeline,0,timeline.size,30.0) }.exceptionOrNull()
+        check(error is AiProblem)
+    }
+    check(AiEngine.parseMoments("```json\n"+json+"\n```",timeline,0,timeline.size,30.0)==m)
+    pass("Gemini chat envelope, multi-part text, thought filtering, completion diagnostics and malformed JSON rejection")
     val strategy = MomentStrategy.preset("viral").copy(name = "Indonesia", minScore = 80, maxSeconds = 45, language = "id")
     val snapshot = AiPlan(customPrompt = "Focus on grounded claims", strategy = strategy)
     check(AiPlan.fromJson(snapshot.json().toString()) == snapshot)
@@ -207,7 +232,28 @@ fun main(): Unit = runBlocking {
             }
             "/v1beta/models/gemini-test:generateContent" -> {
                 check(exchange.requestHeaders.getFirst("x-goog-api-key")=="gemini-key")
+                val config = JSONObject(String(body)).getJSONObject("generationConfig")
+                check(config.getString("responseMimeType")=="application/json" && !config.has("responseFormat"))
                 """{"candidates":[{"content":{"parts":[{"text":${JSONObject.quote(moment)}}]}}]}"""
+            }
+            "/v1beta/models/gemini-3.8-flash:generateContent", "/flash-fail/models/gemini-3.8-flash:generateContent" -> {
+                check(exchange.requestHeaders.getFirst("x-goog-api-key")=="gemini-key")
+                check(exchange.requestHeaders.getFirst("Authorization")==null)
+                val req = JSONObject(String(body))
+                val config = req.getJSONObject("generationConfig")
+                check(!config.has("responseMimeType"))
+                val format = config.getJSONObject("responseFormat").getJSONObject("text")
+                check(format.getString("mimeType")=="APPLICATION_JSON")
+                val properties = format.getJSONObject("schema").getJSONObject("properties")
+                if (properties.has("ok")) {
+                    check(properties.getJSONObject("ok").getString("type")=="boolean")
+                    val answer = if(path.startsWith("/flash-fail")) """{"ok":"true"}""" else """{"ok":true}"""
+                    geminiEnvelope(answer).toString()
+                } else {
+                    val fields = properties.getJSONObject("moments").getJSONObject("items").getJSONObject("properties")
+                    check(fields.has("start_word") && fields.has("end_word") && fields.has("cut_middle") && fields.has("hook_reorder"))
+                    geminiEnvelope(moment).toString()
+                }
             }
             "/v1/messages" -> {
                 check(exchange.requestHeaders.getFirst("x-api-key")=="anthropic-key")
@@ -337,6 +383,12 @@ fun main(): Unit = runBlocking {
             check(ms.single().judul=="Good")
         }
         pass("mock chat APIs: OpenAI-compatible, Gemini, Anthropic")
+        val flash = native.copy(baseUrl="$base/v1beta",model="models/gemini-3.8-flash")
+        AiEngine.testMoment(flash,"gemini-key")
+        check(AiEngine.moments(flash,"gemini-key",timeline,30.0) {}.single().judul=="Good")
+        val wrongType = runCatching { AiEngine.testMoment(flash.copy(baseUrl="$base/flash-fail"),"gemini-key") }.exceptionOrNull()
+        check(wrongType is AiProblem && "boolean ok=true" in AiDiagnostics.describe(wrongType))
+        pass("Gemini 3.8 Flash structured test and real ranking HTTP contract; string boolean rejected")
         val longPcm = dir.resolve("long.f32")
         java.io.RandomAccessFile(longPcm, "rw").use { it.setLength((300 * 16000 + 16000L) * 4) }
         val chunked = AiEngine.transcribe(asr,"asr-key",longPcm,"id",dir) {}
@@ -387,8 +439,8 @@ fun main(): Unit = runBlocking {
         check(momentPause is AiQuotaPaused && received.count{it=="/v1/chat/completions"}==chatBefore+1)
         pass("installed request gate enforces daily limit for real ASR, alternate endpoint, resume, and moment requests")
     } finally { server.stop(0); pool.shutdownNow(); dir.deleteRecursively() }
-    check(tests == 24)
-    println("$tests/24 tests passed")
+    check(tests == 26)
+    println("$tests/26 tests passed")
     // Executor has idle worker threads; terminate standalone harness deterministically.
     kotlin.system.exitProcess(0)
 }
