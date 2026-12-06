@@ -118,6 +118,9 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
     var loadingAssets by remember { mutableStateOf(false) }
     var stock by remember { mutableStateOf(false) }
     var resultTab by rememberSaveable { mutableStateOf(false) }
+    var historyTab by rememberSaveable { mutableStateOf(false) }
+    var advancedSetup by rememberSaveable { mutableStateOf(false) }
+    var productionSetup by rememberSaveable { mutableStateOf(false) }
     var options by rememberSaveable(stateSaver = optionsSaver) { mutableStateOf(defaultOptions()) }
     var automatic by rememberSaveable { mutableStateOf(defaults.getBoolean("automatic", false)) }
     var longVideoBase by rememberSaveable { mutableStateOf(defaults.getBoolean("longVideoBase", true)) }
@@ -400,10 +403,13 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
                         }
                     }
                     Text(stringResource(R.string.aiClipQueue_source_first_hour), color = ConcatColors.fgMuted)
+                    TextButton(onClick = { advancedSetup = !advancedSetup }) { Text(if (advancedSetup) "Hide advanced settings" else "Advanced settings") }
+                    if (advancedSetup) {
                     PlanPicker(stringResource(R.string.phoneAiClip_speechProvider), defaultT, transcript, true) { transcript = it; if (it.remote && language !in listOf(null, "id", "en")) language = null }
                     PlanPicker(stringResource(R.string.phoneAiClip_rankingProvider), defaultM, moment, true) { moment = it.copy(customPrompt = moment.customPrompt, strategy = moment.strategy) }
                     MomentStrategyControls(moment, true) { moment = it }
                     if (!moment.strategy.acceptsTarget(target)) Text("Choose a duration within the strategy bounds.", color = ConcatColors.warn)
+                    }
                     SpeechLanguagePicker(if (transcript.remote) CAPTION_LANGUAGES.take(3) else CAPTION_LANGUAGES, language) { language = it }
                     if (requireLocal) {
                         Text(stringResource(R.string.phoneAiClip_whisperSpeechModel), style = ConcatType.heading)
@@ -426,7 +432,8 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
                     }
                     ClipOptionChoices(stringResource(R.string.phoneAiClip_targetDuration), listOf(15,30,45,60,90).map { it.toString() to "${it}s" }, target.toInt().toString()) { target = it.toDouble() }
                     ClipOptionChoices(stringResource(R.string.phoneAiClip_maximumClips), (1..6).toList().map { it.toString() to "Top $it" }, count.toString()) { count = it.toInt() }
-                    ClipRenderOptions(options, !loadingAssets, { options = it }, {
+                    TextButton(onClick = { productionSetup = !productionSetup }) { Text(if (productionSetup) "Hide production settings" else "Optional production settings") }
+                    if (productionSetup) ClipRenderOptions(options, !loadingAssets, { options = it }, {
                         broll.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                     }, { stock = true }, previewSource = inputs.firstOrNull { it.kind == ClipInputKind.GALLERY }?.value)
                     TextButton(onClick = { saveDefaults(); info = context.getString(R.string.aiClipQueue_defaults_saved) }) {
@@ -451,19 +458,24 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
                 OutlinedButton(onClick = { showLink = true; permission = false }, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.phoneAiClip_addLinks)) }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(!resultTab, { resultTab = false }, label = { Text("Queue · " + jobs.size) })
-                FilterChip(resultTab, { resultTab = true }, label = { Text(stringResource(R.string.phoneAiClip_results)) })
-                Spacer(Modifier.weight(1f))
+                FilterChip(!resultTab && !historyTab, { resultTab = false; historyTab = false }, label = { Text("Queue · " + jobs.size) })
+                FilterChip(resultTab, { resultTab = true; historyTab = false }, label = { Text(stringResource(R.string.phoneAiClip_results)) })
+                FilterChip(historyTab, { historyTab = true; resultTab = false }, label = { Text("History") })
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = { if (running) queue.pauseAll() else startQueue() }) { Text(if (running) stringResource(R.string.phoneAiClip_pauseAll) else stringResource(R.string.phoneAiClip_start)) }
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = { showGuide = true }) { Text(stringResource(R.string.aiClipQueue_guide)) }
             }
             Row(Modifier.horizontalScroll(rememberScrollState())) {
-                TextButton(onClick = { showGuide = true }) { Text(stringResource(R.string.aiClipQueue_guide)) }
                 TextButton(onClick = { confirmClearCache = true }, enabled = !running && !archiveBusy) { Text(stringResource(R.string.phoneAiClip_clearReusableSpeechCache)) }
                 TextButton(onClick = { confirmClean = true }, enabled = !running && !archiveBusy) { Text(stringResource(R.string.phoneAiClip_cleanUnusedStaging)) }
                 TextButton(onClick = { restore.launch(arrayOf("application/zip", "application/octet-stream")) }, enabled = !running && !archiveBusy) { Text(stringResource(R.string.phoneAiClip_restoreProject)) }
             }
             if (archiveBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (resultTab) {
+            if (historyTab) {
+                AnalysisHistory(jobs, onOpen, Modifier.weight(1f))
+            } else if (resultTab) {
                 ClipResultsLibrary(jobs, onOpen, Modifier.weight(1f), if (!running && !archiveBusy) ::backupProject else null)
             } else LazyColumn(Modifier.weight(1f), state = queueListState, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (jobs.isEmpty()) item { Text(stringResource(R.string.phoneAiClip_addVideosOrAuthorizedLinks), color = ConcatColors.fgMuted) }
@@ -504,6 +516,7 @@ private fun SourceOverrideDialog(input: ClipJobInput, existing: ClipSourceOverri
         dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } })
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QueueJobCard(job: ClipQueueJob, queue: AiClipQueueManager, onOpen: (String, String?) -> Unit,
     onRemove: () -> Unit, onClone: () -> Unit, onBackup: (() -> Unit)? = null,
@@ -523,7 +536,7 @@ private fun QueueJobCard(job: ClipQueueJob, queue: AiClipQueueManager, onOpen: (
             color = if (job.status == ClipJobStatus.FAILED) ConcatColors.warn else ConcatColors.accent)
         if (job.notice.isNotBlank()) Text(job.notice, color = ConcatColors.warn)
         Text(job.config.language.uppercase() + " · " + job.config.target.toInt() + "s · Top " + job.config.count +
-            " · " + job.config.render.resolution + "p · " + (if (job.config.automatic) "Auto" else "Review"),
+            " · " + (job.config.render.resolution.takeIf { it > 0 }?.let { "${it}p" } ?: "Original") + " · " + (if (job.config.automatic) "Auto" else "Review"),
             color = ConcatColors.fgMuted)
         TextButton(onClick = { showDetails = !showDetails }) { Text(if (showDetails) stringResource(R.string.phoneAiClip_hideDetails) else stringResource(R.string.phoneAiClip_jobDetails)) }
         if (showDetails) {
@@ -556,7 +569,10 @@ private fun QueueJobCard(job: ClipQueueJob, queue: AiClipQueueManager, onOpen: (
             Text(job.error, color = ConcatColors.warn)
             TextButton(onClick = { clipboard.setText(AnnotatedString(job.error)) }) { Text(stringResource(R.string.phoneAiClip_copyError)) }
         }
-        if (!readOnly) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (!readOnly && showReviewActions && job.status in setOf(ClipJobStatus.REVIEW, ClipJobStatus.COMPLETE)) {
+            Button(onClick = { onOpen(job.project, "review") }, modifier = Modifier.fillMaxWidth()) { Text("Review moments") }
+        }
+        if (!readOnly) FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             when (job.status) {
                 ClipJobStatus.WAITING -> {
                     TextButton(onClick = { queue.move(job.id, -1) }) { Text(stringResource(R.string.phoneAiClip_moveUp)) }
@@ -574,12 +590,50 @@ private fun QueueJobCard(job: ClipQueueJob, queue: AiClipQueueManager, onOpen: (
                     if (job.phase == ClipJobPhase.ANALYSIS) TextButton(onClick = onClone) { Text(stringResource(R.string.phoneAiClip_retryWithSettings)) }
                 }
                 ClipJobStatus.REVIEW, ClipJobStatus.COMPLETE -> {
-                    if (showReviewActions) TextButton(onClick = { onOpen(job.project, "autoclip") }) { Text(stringResource(R.string.phoneAiClip_reviewEdit)) }
                     TextButton(onClick = { queue.exportSelected(job.id) }) { Text(stringResource(R.string.phoneAiClip_exportSelected)) }
                 }
             }
             if (onBackup != null) TextButton(onClick = onBackup) { Text(stringResource(R.string.phoneAiClip_backupProject)) }
             if (job.status !in activeClipStatuses) TextButton(onClick = onRemove) { Text(stringResource(R.string.phoneAiClip_remove)) }
+        }
+    }
+}
+
+@Composable
+private fun AnalysisHistory(jobs: List<ClipQueueJob>, onOpen: (String, String?) -> Unit, modifier: Modifier) {
+    val app = LocalContext.current.applicationContext.concat
+    var records by remember { mutableStateOf(emptyList<AutoClipState>()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(jobs.map { it.id to it.status }) {
+        try {
+            val paths = (jobs.filter { it.status !in activeClipStatuses }.map { it.project } +
+                app.api.listProjects().map { it.path }).filter { it.isNotBlank() }.distinct()
+            records = withContext(Dispatchers.IO) {
+                val archived = File(app.filesDir, "auto-clip-analyses").listFiles().orEmpty()
+                    .filter { it.extension == "properties" }.sortedByDescending { it.lastModified() }
+                    .mapNotNull { file -> runCatching { AutoClipReviewStore.forAnalysis(app.filesDir, file.nameWithoutExtension).load() }
+                        .onFailure { error = "Some saved reviews could not be read; their files are preserved." }.getOrNull() }
+                val legacy = paths.filterNot { app.clipQueue.isLocked(it) }.mapNotNull { path ->
+                    runCatching { AutoClipReviewStore.forProject(app.filesDir, path).load() }.getOrNull()
+                }
+                (archived + legacy).filter { it.source != null && it.originProject.isNotBlank() }.distinctBy { it.analysisId }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { error = "Could not load analysis history." }
+    }
+    LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        error?.let { item { Text(it, color = ConcatColors.warn) } }
+        if (records.isEmpty()) item { Text("No saved analyses yet.", color = ConcatColors.fgMuted) }
+        items(records, key = { it.analysisId }) { record ->
+            Column(Modifier.fillMaxWidth().background(ConcatColors.raised, RoundedCornerShape(12.dp)).padding(12.dp)) {
+                Text(record.assetFile()?.name.orEmpty(), style = ConcatType.heading, color = ConcatColors.fg)
+                Text("${record.candidates.size} moments · ${record.outputs.size} projects", color = ConcatColors.fgMuted)
+                if (record.assetFile()?.isFile != true) Text("Original media offline", color = ConcatColors.warn)
+                val archived = File(app.filesDir, "auto-clip-analyses/${record.analysisId}.properties").isFile
+                Button(enabled = !app.clipQueue.isLocked(record.originProject),
+                    onClick = { onOpen(record.originProject, if (archived) "review:${record.analysisId}" else "review") },
+                    modifier = Modifier.fillMaxWidth()) { Text("Review moments") }
+            }
         }
     }
 }

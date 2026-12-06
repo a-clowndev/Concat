@@ -15,6 +15,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -22,6 +23,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import app.concat.editor.engine.Wakefulness
 import app.concat.editor.ui.EngineFailedScreen
 import app.concat.editor.ui.editor.EditorScreen
+import app.concat.editor.ui.editor.AiClipReviewScreen
 import app.concat.editor.ui.projects.ProjectsScreen
 import app.concat.editor.ui.projects.AiClipQueueScreen
 import app.concat.editor.ui.projects.AiClipJobNotificationDialog
@@ -107,17 +109,37 @@ class MainActivity : ComponentActivity() {
                 var session by rememberSaveable { mutableIntStateOf(0) }
                 var settings by rememberSaveable { mutableStateOf(false) }
                 var queue by rememberSaveable { mutableStateOf(false) }
+                var reviewProject by rememberSaveable { mutableStateOf<String?>(null) }
+                var reviewId by rememberSaveable { mutableStateOf<String?>(null) }
+                var reviewSession by rememberSaveable { mutableIntStateOf(0) }
                 val path = open
+                val review = reviewProject
+                val reviewStateHolder = rememberSaveableStateHolder()
                 androidx.compose.runtime.LaunchedEffect(incomingQueue, path, incomingJob) {
                     if (incomingQueue && path == null) {
                         settings = false; queue = true; incomingQueue = false; incomingDetail = false
                     }
                 }
-                if (path == null && settings) {
+                if (path == null && review != null) {
+                    val reviewKey = reviewId ?: review
+                    reviewStateHolder.SaveableStateProvider(reviewKey) {
+                        AiClipReviewScreen(review, reviewId, reviewSession,
+                            onBack = { reviewProject = null; reviewId = null },
+                            onOpenEditor = { project, startTool ->
+                                if (!concat.clipQueue.isLocked(project)) { session += 1; tool = startTool; open = project }
+                            })
+                    }
+                } else if (path == null && settings) {
                     SettingsScreen(onBack = { settings = false })
                 } else if (path == null && queue) {
                     AiClipQueueScreen(onBack = { queue = false }, onOpen = { project, startTool ->
-                        if (!concat.clipQueue.isLocked(project)) { session += 1; tool = startTool; open = project }
+                        if (!concat.clipQueue.isLocked(project)) {
+                            if (startTool == "review" || startTool?.startsWith("review:") == true) {
+                                reviewProject = project
+                                reviewId = startTool?.substringAfter(':', "")?.takeIf { it.isNotBlank() }
+                                reviewSession += 1
+                            } else { session += 1; tool = startTool; open = project }
+                        }
                     }, incomingLink = incomingLink, onLinkConsumed = { incomingLink = null },
                         incomingJobId = incomingJob, onJobConsumed = { incomingJob = null })
                 } else if (path == null) {
@@ -136,6 +158,7 @@ class MainActivity : ComponentActivity() {
                     EditorScreen(path, session, onClosed = {
                         open = null
                         tool = null
+                        if (reviewProject != null) reviewSession += 1
                     }, startTool = tool, incomingLink = incomingLink,
                         onLinkConsumed = { incomingLink = null })
                     if (incomingDetail && incomingJob != null) AiClipJobNotificationDialog(

@@ -89,7 +89,7 @@ private fun ProjectView.reviewClips() = clips.filter { it.kind == ClipKind.Video
 }
 
 internal class AutoClipViewModel(application: Application, private val path: String,
-    private val externalOwner: String? = null) : AndroidViewModel(application) {
+    private val externalOwner: String? = null, analysisId: String? = null) : AndroidViewModel(application) {
     private val app = application.concat
     private val api = app.api
     private val ai = application.concat.aiSettings
@@ -99,7 +99,8 @@ internal class AutoClipViewModel(application: Application, private val path: Str
     private val remoteRoot = File(application.filesDir, "auto-clip-remote")
     private val workRoot = File(application.cacheDir, "auto-clip-remote")
     private val pcmRoot = File(application.filesDir, "auto-clip-pcm")
-    private val store = AutoClipReviewStore.forProject(application.filesDir, path)
+    private val store = if (analysisId == null) AutoClipReviewStore.forProject(application.filesDir, path)
+        else AutoClipReviewStore.forAnalysis(application.filesDir, analysisId)
     private val disk = Mutex()
     val state = MutableStateFlow(AutoClipState(running = true, stage = "Loading review"))
     private val tracker = JobTracker("captions", ::event)
@@ -585,6 +586,53 @@ internal class AutoClipViewModel(application: Application, private val path: Str
     }
 
     /** Each output uses a fresh native project, independent of the input project's edits. */
+    /** A replacement URI is copied into managed storage and verified before changing the review. */
+    fun relinkSource(uri: android.net.Uri) {
+        val before = state.value
+        val expected = before.sourceIdentity ?: return
+        if (before.running || before.source == null || !beginAnalysis()) return
+        state.update { it.copy(running = true, stage = "Verifying original source", error = null) }
+        remoteJob = viewModelScope.launch {
+            var target: File? = null
+            var committed = false
+            try {
+                val replacement = withContext(Dispatchers.IO) {
+                    val file = File(app.mediaDir, "relinked-${UUID.randomUUID()}." +
+                        File(before.source.path).extension.takeIf { it.matches(Regex("[A-Za-z0-9]{1,8}")) }.orEmpty().ifBlank { "mp4" })
+                    target = file
+                    require(app.mediaDir.usableSpace > expected.bytes) { "Not enough free space for the original video." }
+                    val context = getApplication<Application>()
+                    requireNotNull(context.contentResolver.openInputStream(uri)) { "Could not open selected video." }.use { input ->
+                        file.outputStream().use { output ->
+                            val buffer = ByteArray(128 * 1024)
+                            var total = 0L
+                            while (true) {
+                                currentCoroutineContext().ensureActive()
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                total += read
+                                require(total <= expected.bytes) { "Selected file does not match original video." }
+                                output.write(buffer, 0, read)
+                            }
+                        }
+                    }
+                    before.relink(file)
+                }
+                disk.withLock {
+                    withContext(NonCancellable + Dispatchers.IO) { store.save(replacement); committed = true }
+                    state.value = replacement.copy(error = null)
+                }
+            } catch (e: CancellationException) {
+                state.value = before.copy(error = "Relink cancelled.")
+                throw e
+            } catch (e: Exception) {
+                state.value = before.copy(error = e.message ?: "Could not relink source.")
+            } finally {
+                if (!committed) withContext(NonCancellable + Dispatchers.IO) { target?.delete() }
+            }
+        }
+    }
+
     /** Never silently use another video for an existing transcript. */
     private suspend fun verifiedAsset(): File {
         val snapshot = state.value

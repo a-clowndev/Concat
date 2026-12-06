@@ -264,9 +264,11 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
         }
         if (uri == null) awaitingFancam = false
     }
-    LaunchedEffect(view != null) {
+    LaunchedEffect(view != null, autoClipState.running, autoClipState.source != null) {
         if (askedForVideo || view == null) return@LaunchedEffect
+        if (startTool == "autoclip" && autoClipState.running) return@LaunchedEffect
         askedForVideo = true
+        if (startTool == "autoclip" && autoClipState.source != null) return@LaunchedEffect
         if (view.clips.none { if (startTool == "captions") it.kind.hasSound else it.kind == ClipKind.Video }) {
             panel = null
             pickForCaptions.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
