@@ -9,6 +9,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import app.concat.editor.concat
 import app.concat.editor.media.DirectMediaDownload
+import app.concat.editor.media.YoutubeMediaLink
+import app.concat.editor.media.YoutubeMediaDownload
 import app.concat.editor.ui.components.ToolPanel
 import app.concat.editor.ui.theme.ConcatColors
 import kotlinx.coroutines.CancellationException
@@ -25,10 +27,19 @@ internal fun LinkImportPanel(editor: EditorViewModel, initialUrl: String, close:
     var fraction by remember { mutableFloatStateOf(0f) }
     var progressText by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
+    var permissionConfirmed by remember(url) { mutableStateOf(false) }
+    val youtube = YoutubeMediaLink.isYoutube(url)
     ToolPanel("Import link", onClose = { job?.cancel(); close() }) {
-        Text("Import a direct HTTPS video, audio or image file that you have permission to use. Max 1 GB. Pages and streaming playlists are not supported.", color = ConcatColors.fgMuted)
-        OutlinedTextField(url, { url = it.take(8192) }, label = { Text("Media URL") },
+        Text("Import a direct HTTPS video, audio or image file, or a single YouTube video you have permission to download. Max 1 GB. No playlists or restricted videos.", color = ConcatColors.fgMuted)
+        OutlinedTextField(url, { url = it.take(8192); error = null }, label = { Text("Media URL") },
             modifier = Modifier.fillMaxWidth(), enabled = !running, maxLines = 3)
+        if (youtube) {
+            Row {
+                Checkbox(checked = permissionConfirmed, onCheckedChange = { permissionConfirmed = it }, enabled = !running)
+                Text("I have permission from YouTube and the rights holder to download this video.", color = ConcatColors.fgMuted, modifier = Modifier.weight(1f).padding(top = 12.dp))
+            }
+            Text("Available MP4 quality depends on the source. No sign-in or restricted content.", color = ConcatColors.fgMuted)
+        }
         if (running) {
             Text(progressText)
             if (fraction > 0f) LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
@@ -36,11 +47,14 @@ internal fun LinkImportPanel(editor: EditorViewModel, initialUrl: String, close:
             TextButton(onClick = { job?.cancel() }) { Text("Cancel download") }
         }
         error?.let { Text(it, color = ConcatColors.warn) }
-        Button(enabled = url.isNotBlank() && !running, modifier = Modifier.fillMaxWidth(), onClick = {
+        Button(enabled = url.isNotBlank() && !running && (!youtube || permissionConfirmed), modifier = Modifier.fillMaxWidth(), onClick = {
             running = true; error = null; fraction = 0f; progressText = "Connecting"
             job = scope.launch {
                 try {
-                    val file = DirectMediaDownload.download(url, app.mediaDir) { copied, total ->
+                    val file = if (youtube) YoutubeMediaDownload.download(app, url, app.mediaDir) { progress ->
+                        fraction = progress
+                        progressText = "Downloading video: ${(progress * 100).toInt()}%"
+                    } else DirectMediaDownload.download(url, app.mediaDir) { copied, total ->
                         fraction = if (total > 0) (copied.toDouble() / total).toFloat().coerceIn(0f, 1f) else 0f
                         progressText = "${copied / 1024 / 1024} MB downloaded"
                     }

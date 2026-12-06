@@ -47,6 +47,17 @@ object Smoke {
         }
         app.scope.launch {
             try {
+                // Exercise the bundled resolver executable offline, without a media request.
+                val downloader = com.yausername.youtubedl_android.YoutubeDL.getInstance()
+                downloader.init(app)
+                val version = downloader.execute(com.yausername.youtubedl_android.YoutubeDLRequest("https://www.youtube.com/").apply {
+                    addOption("--no-config")
+                    addOption("--no-plugin-dirs")
+                    addOption("--no-remote-components")
+                    addOption("--version")
+                }).out.trim()
+                check(Regex("""[0-9]{4}\.[0-9]{2}\.[0-9]{2}.*""").matches(version)) { "Bundled media resolver failed." }
+                Log.i(TAG, "smoke: bundled offline media resolver ready ($version)")
                 Log.i(TAG, "smoke: exporting ${clip.absolutePath}")
                 File(app.projectsDir, "smoke").deleteRecursively()
                 val path = app.api.createProject(app.projectsDir.absolutePath, "smoke", 1080, 1920, 30)

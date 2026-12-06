@@ -9,6 +9,17 @@ fun main() = runBlocking {
     for (url in listOf("http://example.com/x.mp4", "file:///tmp/x.mp4", "https://key@example.com/x.mp4", "https://example.com/x.mp4#frag")) {
         check(runCatching { DirectMediaDownload.validate(url) }.isFailure)
     }
+    val video = "QprPgDnu0xg"
+    val canonical = "https://www.youtube.com/watch?v=$video"
+    for (url in listOf("https://youtu.be/$video?si=example", canonical, "https://m.youtube.com/shorts/$video",
+        "$canonical&list=playlist")) {
+        check(YoutubeMediaLink.isYoutube(url) && YoutubeMediaLink.canonical(url) == canonical)
+    }
+    for (url in listOf("http://youtu.be/$video", "https://youtu.be:999/$video", "https://youtube.com/playlist?list=x",
+        "https://youtube.com/live/$video", "https://youtube.com/watch?v=$video&v=second",
+        "https://youtube.com.example.com/watch?v=$video", "https://youtu.be/$video/extra",
+        "https://user@youtube.com/watch?v=$video")) check(runCatching { YoutubeMediaLink.canonical(url) }.isFailure)
+    check(!YoutubeMediaLink.isYoutube("https://youtube.com.example.com/watch?v=$video"))
     val uri = DirectMediaDownload.validate("https://example.com/test.mp4")
     check(DirectMediaDownload.extension(uri, "video/mp4; charset=UTF-8") == "mp4")
     check(DirectMediaDownload.extension(uri, "application/octet-stream") == "mp4")
@@ -28,5 +39,5 @@ fun main() = runBlocking {
        {"id":23,"pageURL":"https://pixabay.com/videos/23/","duration":6,"videos":{"medium":{"url":"https://example.com/x.mp4"}}}
     ]}""")
     check(stock.size == 1 && stock[0].id == 21L && stock[0].author == "Example")
-    println("Media add-ons: 14 checks passed (HTTPS policy, file types, bounds, incomplete transfers, Pixabay source validation)")
+    println("Media add-ons: 27 checks passed (HTTPS policy, file types, bounds, incomplete transfers, Pixabay source validation)")
 }

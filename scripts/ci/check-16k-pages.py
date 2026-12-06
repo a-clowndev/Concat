@@ -10,6 +10,7 @@ libconcat_android.so at 4 KB beside three 16 KB libraries.
 
     scripts/ci/check-16k-pages.py path/to/app.apk
 """
+import io
 import struct
 import sys
 import zipfile
@@ -36,7 +37,24 @@ def main() -> int:
         for name in apk.namelist():
             if not (name.startswith("lib/") and name.endswith(".so")):
                 continue
-            align = load_alignment(apk.read(name))
+            data = apk.read(name)
+            if name.endswith("/libpython.zip.so") and zipfile.is_zipfile(io.BytesIO(data)):
+                # This is the packaged Python distribution, not a loadable library.
+                # Audit each executable/library in it as well as the outer APK.
+                with zipfile.ZipFile(io.BytesIO(data)) as payload:
+                    elfs = [(member, payload.read(member)) for member in payload.namelist()
+                            if not member.endswith("/") and payload.read(member)[:4] == b"\x7fELF"]
+                    if not elfs:
+                        raise ValueError("Python bundle has no ELF binaries")
+                    for member, binary in elfs:
+                        align = load_alignment(binary)
+                        ok = align >= PAGE
+                        bad += not ok
+                        if not ok:
+                            print(f"BAD {align:>6}  {name}!{member}")
+                    print(f"checked {len(elfs)} ELF binaries in {name}")
+                continue
+            align = load_alignment(data)
             ok = align >= PAGE
             bad += not ok
             print(f"{'ok ' if ok else 'BAD'} {align:>6}  {name}")
