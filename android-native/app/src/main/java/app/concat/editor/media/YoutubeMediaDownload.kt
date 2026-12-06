@@ -4,6 +4,7 @@ package app.concat.editor.media
 import android.content.Context
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
@@ -15,8 +16,8 @@ import kotlinx.coroutines.sync.withLock
 
 /**
  * Opt-in resolver for authorized single video links. No credentials, login, cookies,
- * playlists, downloader self-updates, or remote runtime components. Use a single MP4
- * containing both audio and video, so a separate FFmpeg runtime isn't required.
+ * playlists, downloader self-updates, or remote runtime components. Prefer a complete MP4;
+ * an authorized HTTPS MP4 video + M4A audio pair can be merged by the pinned local FFmpeg.
  */
 internal object YoutubeMediaDownload {
     private val lock = Mutex()
@@ -47,10 +48,12 @@ internal object YoutubeMediaDownload {
                         check(directory.isDirectory || directory.mkdirs()) { "Media folder unavailable." }
                         val staging = File(context.cacheDir, "youtube-$id")
                         check(staging.mkdirs()) { "Download folder unavailable." }
+                        check(staging.usableSpace > 32L * 1024 * 1024) { "Not enough storage for download." }
                         var result: File? = null
                         var keep = false
                         try {
                             downloader.init(context.applicationContext)
+                            FFmpeg.getInstance().init(context.applicationContext)
                             ensureActive()
                             val request = YoutubeDLRequest(url).apply {
                                 addOption("--no-config")
@@ -65,14 +68,15 @@ internal object YoutubeMediaDownload {
                                 addOption("--socket-timeout", 20)
                                 addOption("--retries", 2)
                                 addOption("--fragment-retries", 2)
-                                // No live/fragmented HLS downloads or separate tracks.
+                                // No live/fragmented HLS or protected streams. Merge only normal HTTPS tracks.
                                 addOption("--match-filter", "!is_live & !was_live")
-                                addOption("-f", "b[ext=mp4][protocol=https][vcodec!=none][acodec!=none][height<=1080]")
+                                addOption("-f", "b[ext=mp4][protocol=https][vcodec!=none][acodec!=none][height<=1080]/bv[ext=mp4][protocol=https][height<=1080]+ba[ext=m4a][protocol=https]")
+                                addOption("--merge-output-format", "mp4")
                                 addOption("-o", File(staging, "source.%(ext)s").absolutePath)
                             }
                             try {
                                 downloader.execute(request, id) { progress, _, _ ->
-                                    if ((staging.listFiles()?.sumOf { it.length() } ?: 0L) > LIMIT) {
+                                    if ((staging.listFiles()?.sumOf { it.length() } ?: 0L) > 2 * LIMIT) {
                                         overflow.set(true)
                                         downloader.destroyProcessById(id)
                                     } else if (!owner.isActive) {

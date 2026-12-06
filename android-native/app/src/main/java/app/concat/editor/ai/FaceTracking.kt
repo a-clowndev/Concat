@@ -74,3 +74,25 @@ fun lacakFancam(path: String, a: Double, b: Double, config: FancamConfig,
         return FancamTrackResult(trackFancam(frames,config),width,height)
     } finally { runCatching { det.close() }; runCatching { mmr.release() } }
 }
+
+/** Automatic dominant-face mode shares real detector and upright coordinate geometry. */
+fun lacakWajahDominan(path: String, a: Double, b: Double, onProgress: (Int) -> Unit): FancamTrackResult {
+    require(b > a && b-a <= 600.0)
+    val times = (0..((b-a)*6).toInt()).map { a + it/6.0 }.filter { it < b }
+    val mmr = MediaMetadataRetriever(); val det = pencariFancam()
+    try {
+        mmr.setDataSource(path)
+        val w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: error("No width")
+        val h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: error("No height")
+        val rotation = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull()
+        val (width,height) = if(rotation==90 || rotation==270) h to w else w to h
+        val frames = times.mapIndexed { i,t ->
+            onProgress(i * 100 / times.size)
+            val bmp = faceFrame(mmr, t)
+            val faces = if (bmp == null) emptyList() else try { kotakFancam(det,bmp) } finally { bmp.recycle() }
+            FaceFrame(t,faces)
+        }
+        onProgress(100)
+        return FancamTrackResult(trackDominantFaces(frames),width,height)
+    } finally { runCatching { det.close() }; runCatching { mmr.release() } }
+}

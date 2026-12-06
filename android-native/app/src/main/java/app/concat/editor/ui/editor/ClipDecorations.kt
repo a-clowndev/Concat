@@ -27,18 +27,33 @@ internal fun clipCues(lines: List<SpeechLine>, duration: Double): List<ClipCue> 
     }
     return result
 }
+// Names and approved stock tags are useful even for domain-specific dialogue.
+private val commonWords = setOf("yang", "dan", "ini", "itu", "dengan", "untuk", "dari", "kita", "saya", "kamu", "juga",
+    "akan", "tidak", "bisa", "karena", "the", "this", "that", "from", "with", "your", "have", "what", "there", "about")
+private fun meaningfulTokens(text: String): Set<String> = Regex("[\\p{L}\\p{N}]{3,}")
+    .findAll(text.lowercase()).map { it.value }.filter { it !in commonWords && it.any(Char::isLetter) }.toSet()
+
+internal fun suggestedStockQueries(lines: List<SpeechLine>): List<String> {
+    return lines.flatMap { meaningfulTokens(it.text) }.groupingBy { it }.eachCount().entries
+        .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenByDescending { it.key.length }.thenBy { it.key })
+        .take(5).map { it.key }
+}
+
 internal data class BrollSlot(val at: Double, val duration: Double, val asset: String)
-internal fun planBroll(assets: List<String>, duration: Double, cues: List<ClipCue>, automatic: Boolean, offset: Int): List<BrollSlot> {
+internal fun planBroll(assets: List<String>, duration: Double, cues: List<ClipCue>, automatic: Boolean, offset: Int, speech: List<SpeechLine> = emptyList(), labels: Map<String, String> = emptyMap()): List<BrollSlot> {
     if (assets.isEmpty() || duration < 2.0) return emptyList()
-    val starts = if (automatic) (cues.map { it.at } + generateSequence(duration * .25) { it + 7.0 }.take(8).toList()).sorted()
+    val assetTokens = assets.associateWith { meaningfulTokens(it.substringAfterLast('/') + " " + labels[it].orEmpty()) }
+    val matching = speech.filter { line -> assetTokens.values.any { tokens -> tokens.intersect(meaningfulTokens(line.text)).isNotEmpty() } }
+    val starts = if (automatic) (cues.map { it.at } + matching.map { it.start } + generateSequence(duration * .25) { it + 7.0 }.take(8).toList()).sorted()
         else listOf(duration * .25)
     val result = mutableListOf<BrollSlot>()
     for (start in starts) {
         if (start < 0.5 || start + 1.0 > duration ||
             result.lastOrNull()?.let { start < it.at + it.duration + 2.0 } == true) continue
         val keyword = cues.firstOrNull { kotlin.math.abs(it.at - start) < .05 }?.keyword
-        val asset = assets.firstOrNull { keyword != null && it.substringAfterLast('/').contains(keyword, true) }
-            ?: assets[(offset + result.size) % assets.size]
+        val spoken = meaningfulTokens(speech.filter { it.start < start + 2.5 && it.end > start - 1 }.joinToString(" ") { it.text } + " " + keyword.orEmpty())
+        val ranked = assets.map { it to assetTokens.getValue(it).intersect(spoken).size }.maxByOrNull { it.second }
+        val asset = ranked?.takeIf { it.second > 0 }?.first ?: assets[(offset + result.size) % assets.size]
         result += BrollSlot(start, minOf(2.5, duration - start), asset)
         if (result.size >= 8) break
     }

@@ -74,10 +74,28 @@ fun main() {
         check(planMomentAppend(source, 30.0, 0.0, listOf(first), mapOf(first.id to MomentTrim(0.0, 25.0))).single().duration == 25.0)
         check(runCatching { planMomentAppend(source, 30.0, 0.0, listOf(first), mapOf(first.id to MomentTrim(0.0, 91.0))) }.isFailure)
         check(dir.listFiles()!!.map { it.name } == listOf("review.properties"))
+        val project = dir.resolve("result").apply { mkdir() }
+        val manifest = project.resolve("concat.json").apply { writeText("settings") }
+        val doc = project.resolve("project.concat").apply { writeText("original edit") }
+        val revision = projectRevision(project)
+        val output = enhanced.outputs.single().copy(project = project.absolutePath, publishedRevision = revision)
+        check(output.matchesPublishedRevision(projectRevision(project)))
+        doc.writeText("corrected edit")
+        check(!output.matchesPublishedRevision(projectRevision(project)))
+        check(!output.copy(publishedRevision = "").matchesPublishedRevision(revision))
+        val archived = AutoClipReviewStore.forProject(dir, "/source/project")
+        archived.save(enhanced.copy(outputs = listOf(output)))
+        check(archived.load().outputs.single() == output)
+        archived.save(AutoClipState())
+        check(archived.load().outputs.isEmpty())
+        check(ClipOutputHistory(dir.resolve("ai-clip-results")).load().single() == output)
+        val refreshed = output.copy(published = "content://media/new", publishedRevision = projectRevision(project))
+        archived.save(enhanced.copy(outputs = listOf(refreshed)))
+        check(ClipOutputHistory(dir.resolve("ai-clip-results")).load().single() == refreshed)
         file.writeText("version=999")
         check(runCatching { store.load() }.isFailure)
         store.save(AutoClipState())
         check(store.load() == AutoClipState() && !file.exists())
     } finally { dir.deleteRecursively() }
-    println("Auto Clip review: 32 checks passed (trim, preview, identity, append recovery, undo/redo and disk)")
+    println("Auto Clip review: 39 checks passed (trim, preview, identity, append recovery, undo/redo and disk)")
 }

@@ -157,7 +157,7 @@ jobs:
           kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/ai/providers/{AiConfig,AiHttp,AiDiagnostics,AiEngine,AiRateGate,AiTypes}.kt android-native/tests/{AiEngineTest,AiRateTest}.kt -include-runtime -d "$tmp/tests.jar"
           java -cp "$tmp/tests.jar:$cp" app.concat.editor.ai.providers.AiEngineTestKt
           java -cp "$tmp/tests.jar:$cp" app.concat.editor.ai.providers.AiRateTestKt
-          kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/media/{DirectMediaDownload,PixabayStock,YoutubeMediaLink}.kt android-native/tests/AddonMediaTest.kt -include-runtime -d "$tmp/media-tests.jar"
+          kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/media/{DirectMediaDownload,PixabayStock,YoutubeMediaLink,SourceVideoFormat}.kt android-native/tests/AddonMediaTest.kt -include-runtime -d "$tmp/media-tests.jar"
           java -cp "$tmp/media-tests.jar:$cp" app.concat.editor.media.AddonMediaTestKt
           kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/api/Model.kt android-native/app/src/main/java/app/concat/editor/models/SpeechModelSelection.kt android-native/tests/SpeechModelSelectionTest.kt -include-runtime -d "$tmp/speech-tests.jar"
           java -cp "$tmp/speech-tests.jar:$cp" app.concat.editor.models.SpeechModelSelectionTestKt
@@ -284,7 +284,11 @@ jobs:
       # the keystore's, which is what a key made with the keystore has).
       # A prompt on a runner is a step that waits for its timeout.
       - name: Sign with the repository's key
-        if: inputs.sign && matrix.ship
+        id: sign
+        if: >-
+          matrix.ship && (inputs.sign || (github.repository == 'a-clowndev/Concat' &&
+          github.ref == 'refs/heads/integration/main-multi-klip-addons' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')))
         timeout-minutes: 10
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE }}
@@ -295,6 +299,7 @@ jobs:
           set -euo pipefail
           if [ -z "$KEYSTORE_B64" ]; then
             echo "::warning::ANDROID_KEYSTORE is not set; the APK keeps the key made for this run"
+            echo "stable=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           keystore=$RUNNER_TEMP/release.keystore
@@ -317,6 +322,7 @@ jobs:
             --ks-key-alias "$alias" --key-pass env:KEY_PASSWORD "$apk" < /dev/null
           rm -f "$keystore"
           "$tools/apksigner" verify --print-certs "$apk"
+          echo "stable=true" >> "$GITHUB_OUTPUT"
 
       # The engine's library as the linker made it, with its symbol table:
       # what a trace's offsets are looked up in, by the BuildId the trace
@@ -391,6 +397,9 @@ jobs:
           set -euo pipefail
           mkdir stage
           cp "$APK" "stage/Concat-$VERSION-android-${{ matrix.abi }}.apk"
+          if [[ "${{ matrix.ship }}" == "true" ]]; then
+            echo "${{ steps.sign.outputs.stable || 'false' }}" > stage/signing-stable.txt
+          fi
           ls -l stage
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -461,6 +470,16 @@ jobs:
       # pressed all through it: 0.2.10 and 0.2.11 froze the window on every
       # phone the moment an export started (#747), and a launch alone never
       # gets that far. The line runs only once the first has passed.
+      - name: Create an Indonesian speech fixture for the real-ASR gate
+        if: matrix.api == 35
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install --no-install-recommends -y espeak-ng ffmpeg
+          espeak-ng -v id -s 135 -w "$RUNNER_TEMP/speech.wav" "Kenapa kopi terasa pahit? Pertama, gunakan air yang bersih. Jangan lupa mengukur jumlah kopi. Tips penting untuk membuat minuman adalah menjaga suhu air. Setelah itu, aduk secara perlahan. Ternyata waktu seduh sangat berpengaruh. Mari kita belajar membuat kopi yang enak bersama. Perhatikan rasa dan aroma sebelum menambahkan gula."
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i color=c=black:s=640x360:r=24 -i "$RUNNER_TEMP/speech.wav" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest "$RUNNER_TEMP/smoke-asr.mp4"
+
       - name: Start the APK on an emulator, and export on it
         timeout-minutes: 30
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
@@ -477,7 +496,14 @@ jobs:
           disable-animations: true
           script: |
             scripts/ci/smoke-android.sh --out smoke-android --wait 60 apk/Concat-*.apk
-            scripts/ci/smoke-android.sh --out smoke-android/export --no-install --export src/crates/concat-media/fixtures/picture-starts-late.mov apk/Concat-*.apk
+            if [ "${{ matrix.api }}" == 35 ]; then
+              scripts/ci/smoke-android.sh --out smoke-android/export --no-install --export src/crates/concat-media/fixtures/picture-starts-late.mov --speech "$RUNNER_TEMP/smoke-asr.mp4" apk/Concat-*.apk
+              grep -q "smoke: real multilingual Whisper model download, Indonesian ASR, ranking and queue export passed" smoke-android/export/logcat.txt
+            else
+              scripts/ci/smoke-android.sh --out smoke-android/export --no-install --export src/crates/concat-media/fixtures/picture-starts-late.mov apk/Concat-*.apk
+            fi
+            grep -q "smoke: persistent queue MP4 publication and revision-aware re-export passed" smoke-android/export/logcat.txt
+            grep -q "smoke: native project archive restore and media relink passed" smoke-android/export/logcat.txt
 
       # The log, the screenshot and the rest, pass or fail.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -525,6 +551,11 @@ jobs:
           sha256sum "$apk" > SHA256SUMS.txt
           # Run-specific, non-v tag: no overwrite or upstream desktop release.
           tag="android-addons-${SOURCE_SHA:0:12}-${RUN_ID}-${RUN_ATTEMPT}"
+          if [[ "$(cat signing-stable.txt 2>/dev/null || true)" == true ]]; then
+            signing_note="Signed with the configured repository key. Updates require the same signing certificate as the installed APK."
+          else
+            signing_note="CI preview key generated for this run; installation over prior APKs is not guaranteed. Preserve project data; do not uninstall to update."
+          fi
           cat > notes.md <<EOF
           Android ARM64 APK for the Concat add-ons integration branch.
 
@@ -535,9 +566,8 @@ jobs:
           passed launch and export smoke tests on Android API 30 and 35 (x86_64).
           Physical ARM64 device behavior has not been validated by those tests.
 
-          This is a CI-signed preview, not an official Concat stable release.
-          Its signing key is generated per run, so it might not install over
-          previous APKs. Preserve project data; do not uninstall just to update.
+          This is an integration preview, not an official Concat stable release.
+          ${signing_note}
           EOF
           gh release create "$tag" "$apk" SHA256SUMS.txt \
             --target "$SOURCE_SHA" \

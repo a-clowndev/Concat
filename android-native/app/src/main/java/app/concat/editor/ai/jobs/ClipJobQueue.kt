@@ -53,13 +53,16 @@ internal data class ClipQueueJob(
 
 /** Durable ordered records, single active claim, and explicit recovery after process death. */
 internal class ClipJobQueue(private val file: File) {
-    private val mutable = MutableStateFlow(load().map {
+    private val backup = File(file.parentFile, file.name + ".bak")
+    var recoveredFromBackup = false
+        private set
+    private val mutable = MutableStateFlow(loadRecoverable().map {
         if (it.status == ClipJobStatus.RUNNING) it.copy(status = ClipJobStatus.PAUSED, stage = "Interrupted · resume when ready",
             error = "Android stopped the worker. Completed checkpoints are preserved.") else it
     })
     val jobs = mutable.asStateFlow()
 
-    init { if (file.isFile) save(mutable.value) }
+    init { if (file.isFile || recoveredFromBackup) save(mutable.value) }
 
     @Synchronized fun add(newJobs: List<ClipQueueJob>) {
         require(newJobs.isNotEmpty() && newJobs.all { it.status == ClipJobStatus.WAITING })
@@ -123,6 +126,21 @@ internal class ClipJobQueue(private val file: File) {
         mutable.value = list
     }
 
+    private fun loadRecoverable(): List<ClipQueueJob> {
+        if (!file.exists() && !backup.exists()) return emptyList()
+        return try { load(file) } catch (failure: Exception) {
+            if (!backup.isFile) throw failure
+            val previous = load(backup)
+            if (file.exists()) {
+                // Preserve the damaged snapshot before restoring a last known-good generation.
+                val retained = File(file.parentFile, file.name + ".corrupt-" + UUID.randomUUID())
+                Files.move(file.toPath(), retained.toPath(), StandardCopyOption.ATOMIC_MOVE)
+            }
+            recoveredFromBackup = true
+            previous
+        }
+    }
+
     private fun save(list: List<ClipQueueJob>) {
         val p = Properties()
         p.setProperty("version", "1"); p.setProperty("count", list.size.toString())
@@ -143,12 +161,19 @@ internal class ClipJobQueue(private val file: File) {
         try {
             FileOutputStream(temp).use { p.store(it, null); it.fd.sync() }
             require(temp.length() <= MAX_BYTES) { "Queue is too large." }
+            if (file.isFile) {
+                val previous = File.createTempFile("queue-backup-", ".tmp", parent)
+                try {
+                    file.inputStream().use { input -> FileOutputStream(previous).use { out -> input.copyTo(out); out.fd.sync() } }
+                    Files.move(previous.toPath(), backup.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+                } finally { previous.delete() }
+            }
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
         } finally { temp.delete() }
     }
 
-    private fun load(): List<ClipQueueJob> {
-        if (!file.exists()) return emptyList()
+    private fun load(file: File): List<ClipQueueJob> {
+        require(file.isFile) { "Queue snapshot unavailable." }
         require(file.length() in 1..MAX_BYTES) { "Invalid queue file size." }
         val p = Properties().apply { file.inputStream().use(::load) }
         require(p.getProperty("version") == "1")

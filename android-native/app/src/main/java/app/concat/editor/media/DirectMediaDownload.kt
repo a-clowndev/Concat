@@ -82,6 +82,7 @@ internal object DirectMediaDownload {
                     val expected = con.contentLengthLong
                     require(expected <= MAX_BYTES && expected != 0L) { "Media is empty or exceeds 1 GB." }
                     check(directory.isDirectory || directory.mkdirs()) { "Media folder unavailable." }
+                    check(directory.usableSpace > maxOf(16L * 1024 * 1024, expected + 16L * 1024 * 1024)) { "Not enough storage for download." }
                     val file = File.createTempFile("link-", ".$ext", directory)
                     var complete = false
                     try {

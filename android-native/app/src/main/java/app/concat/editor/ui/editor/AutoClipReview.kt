@@ -103,6 +103,7 @@ internal data class MomentOutput(
     val published: String = "",
     val config: String = "",
     val note: String = "",
+    val publishedRevision: String = "",
 )
 
 internal data class BatchOptions(
@@ -117,7 +118,7 @@ internal data class BatchOptions(
 ) {
     init {
         require(aspect in setOf("source", "portrait", "landscape", "square"))
-        require(reframe in setOf("fit", "cover", "face"))
+        require(reframe in setOf("fit", "cover", "face", "dominant"))
         require(resolution in setOf(0, 480, 720, 1080, 1440, 2160) && fps in setOf(0, 24, 25, 30, 50, 60))
         require(quality in setOf("", "Smaller", "Recommended", "Higher") && brollPaths.size <= 10)
         require(captionLayout in setOf("style", "short", "twoLines", "oneWord"))
@@ -176,6 +177,7 @@ internal data class AutoClipState(
     val jobOptions: BatchOptions? = null,
     val selected: Set<MomentId>? = null,
     val drafts: Map<MomentId, MomentDraft> = emptyMap(),
+    val quotaPaused: Boolean = false,
 ) {
     fun added(moment: MomentCandidate, existing: Set<String>) = receipts[moment.id]?.let { it in existing } == true
 }
@@ -185,9 +187,76 @@ internal data class AutoClipState(
  * Atomic replacement and fsync avoid a half-written review after interruption.
  * Only completed transcription/rank results and append plans are durable.
  */
-internal class AutoClipReviewStore(private val file: File) {
+/** A receipt only proves the saved native project revision that produced it. */
+internal fun projectRevision(project: File): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    // The manifest contains the project settings, but the edit itself is project.concat.
+    // Earlier versions may still store the full edit in the manifest.
+    val manifest = File(project, "concat.json")
+    val document = File(project, "project.concat")
+    for (file in listOf(manifest, document).filter { it.isFile }) {
+        digest.update(file.name.toByteArray(Charsets.UTF_8))
+        digest.update(java.nio.ByteBuffer.allocate(8).putLong(file.length()).array())
+        file.inputStream().use { input ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                digest.update(buffer, 0, read)
+            }
+        }
+    }
+    require(manifest.isFile || document.isFile) { "Saved project revision is unavailable." }
+    return digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) }
+}
+internal fun MomentOutput.matchesPublishedRevision(revision: String): Boolean =
+    published.isNotBlank() && publishedRevision.isNotBlank() && publishedRevision == revision
+
+/** Independent receipts survive a replacement of the source analysis or deletion of its project.
+ * Per-output atomic files avoid rewriting other jobs' result history.
+ */
+internal class ClipOutputHistory(private val directory: File) {
+    fun record(outputs: List<MomentOutput>) {
+        if (outputs.isEmpty()) return
+        check(directory.isDirectory || directory.mkdirs())
+        for (output in outputs) {
+            val name = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(output.project.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) }
+            val file = File(directory, "$name.properties")
+            if (runCatching { read(file) }.getOrNull() == output) continue
+            val p = Properties().apply {
+                setProperty("start", output.id.start.toString()); setProperty("end", output.id.end.toString())
+                setProperty("source", output.sourceStart.toString()); setProperty("duration", output.duration.toString())
+                setProperty("project", output.project); setProperty("published", output.published)
+                setProperty("config", output.config); setProperty("note", output.note)
+                setProperty("revision", output.publishedRevision)
+            }
+            val temp = File.createTempFile("result-", ".tmp", directory)
+            try {
+                FileOutputStream(temp).use { p.store(it, null); it.fd.sync() }
+                Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally { temp.delete() }
+        }
+    }
+    private fun read(file: File): MomentOutput {
+        require(file.length() in 1..65536)
+        val p = Properties().apply { file.inputStream().use(::load) }
+        fun get(key: String) = requireNotNull(p.getProperty(key))
+        return MomentOutput(MomentId(get("start").toDouble(), get("end").toDouble()),
+            get("source").toDouble(), get("duration").toDouble(), get("project"), get("published"),
+            get("config"), get("note"), p.getProperty("revision", ""))
+    }
+    fun load(): List<MomentOutput> = directory.listFiles().orEmpty().filter { it.extension == "properties" }
+        .sortedByDescending { it.lastModified() }.mapNotNull { runCatching { read(it) }.getOrNull() }
+}
+
+internal class AutoClipReviewStore(private val file: File, private val history: ClipOutputHistory? = null) {
     fun save(state: AutoClipState) {
         val source = state.source
+        // Migrate old receipts before clearing/replacing the only legacy snapshot.
+        if (history != null && state.outputs.isEmpty() && file.isFile)
+            history.record(runCatching { load().outputs }.getOrDefault(emptyList()))
+        history?.record(state.outputs)
         if (source == null) {
             if (file.exists() && !file.delete()) error("Could not clear saved Auto Clip review.")
             return
@@ -245,7 +314,7 @@ internal class AutoClipReviewStore(private val file: File) {
         state.outputs.forEachIndexed { i, output ->
             val key = "output.$i"
             id(key, output.id); put("$key.source", output.sourceStart); put("$key.duration", output.duration)
-            put("$key.project", output.project); put("$key.published", output.published); put("$key.config", output.config); put("$key.note", output.note)
+            put("$key.project", output.project); put("$key.published", output.published); put("$key.config", output.config); put("$key.note", output.note); put("$key.revision", output.publishedRevision)
         }
         state.batch?.let { batch ->
             put("batch.ids", batch.ids.size)
@@ -318,7 +387,7 @@ internal class AutoClipReviewStore(private val file: File) {
         val outputs = List(p.getProperty("outputs", "0").toInt().also { require(it in 0..10000) }) { i ->
             val key = "output.$i"
             MomentOutput(id(key), d("$key.source"), d("$key.duration"), s("$key.project"), s("$key.published"),
-                p.getProperty("$key.config", ""), p.getProperty("$key.note", "")).also {
+                p.getProperty("$key.config", ""), p.getProperty("$key.note", ""), p.getProperty("$key.revision", "")).also {
                 require(it.duration > 0 && it.sourceStart >= source.offset && it.sourceStart + it.duration <= source.offset + source.length + 0.001)
             }
         }
@@ -365,7 +434,7 @@ internal class AutoClipReviewStore(private val file: File) {
             val name = java.security.MessageDigest.getInstance("SHA-256")
                 .digest(File(project).absolutePath.toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(it.toInt() and 255) } + ".properties"
-            return AutoClipReviewStore(File(File(filesDir, "auto-clip-reviews"), name))
+            return AutoClipReviewStore(File(File(filesDir, "auto-clip-reviews"), name), ClipOutputHistory(File(filesDir, "ai-clip-results")))
         }
     }
 }

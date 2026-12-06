@@ -2,6 +2,12 @@
 package app.concat.editor.ui.editor
 
 import android.app.Application
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -36,6 +42,7 @@ import app.concat.editor.ai.providers.Kata
 import app.concat.editor.ai.providers.runAiPlan
 import app.concat.editor.concat
 import app.concat.editor.media.StripKey
+import app.concat.editor.media.sourceVideoFormat
 import app.concat.editor.export.ExportState
 import app.concat.editor.export.ExportChoice
 import app.concat.editor.export.ExportQuality
@@ -244,7 +251,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         if (before.lines.isNotEmpty()) { rank(before.target, before.limit); return }
         if (!beginAnalysis()) return
         afterTranscript = { rank(before.target, before.limit, leaseHeld = true) }
-        state.update { it.copy(running = true, stage = "Transcribing", error = null,
+        state.update { it.copy(running = true, stage = "Transcribing", error = null, quotaPaused = false,
             resumeToken = it.resumeToken.ifBlank { UUID.randomUUID().toString() }) }
         runTranscription()
     }
@@ -259,7 +266,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         }
         if (!beginAnalysis()) return
         afterTranscript = { automaticRank(editor, plan, leaseHeld = true) }
-        state.update { it.copy(running = true, stage = "Transcribing", progress = 0f, error = null,
+        state.update { it.copy(running = true, stage = "Transcribing", progress = 0f, error = null, quotaPaused = false,
             resumeToken = it.resumeToken.ifBlank { UUID.randomUUID().toString() }) }
         runTranscription()
     }
@@ -275,7 +282,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         if (before.running || before.source == null || before.lines.isNotEmpty() || before.pending.isNotEmpty()) return
         if (!beginAnalysis()) return
         afterTranscript = null
-        state.update { it.copy(running = true, stage = "Transcribing", progress = 0f, error = null,
+        state.update { it.copy(running = true, stage = "Transcribing", progress = 0f, error = null, quotaPaused = false,
             resumeToken = it.resumeToken.ifBlank { UUID.randomUUID().toString() }) }
         runTranscription()
     }
@@ -378,7 +385,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
             } catch (e: Exception) {
                 afterTranscript = null
                 tracker.stop()
-                state.update { it.copy(running = false, error = AiDiagnostics.describe(e)) }
+                state.update { it.copy(running = false, error = AiDiagnostics.describe(e), quotaPaused = e is AiQuotaPaused) }
             }
         }
     }
@@ -411,7 +418,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
             return
         }
         if (!leaseHeld && !beginAnalysis()) return
-        state.update { it.copy(running = true, stage = "Ranking moments", progress = 0f, error = null) }
+        state.update { it.copy(running = true, stage = "Ranking moments", progress = 0f, error = null, quotaPaused = false) }
         remoteJob = viewModelScope.launch {
             try {
                 check(source.matches(api.get(path))) { "Source changed. Start a new analysis." }
@@ -445,7 +452,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
             } catch (e: CancellationException) {
                 state.update { it.copy(running = false, error = "Ranking cancelled.") }; throw e
             } catch (e: Exception) {
-                state.update { it.copy(running = false, error = AiDiagnostics.describe(e)) }
+                state.update { it.copy(running = false, error = AiDiagnostics.describe(e), quotaPaused = e is AiQuotaPaused) }
             }
         }
     }
@@ -564,7 +571,11 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                 val file = File(source.path).let { if (it.isAbsolute) it else File(path, source.path) }
                 check(file.isFile) { "Source file not found." }
                 require(options.assets.all { File(it).isFile }) { "Saved B-roll file is missing. Clear the batch and choose new media." }
-                val ranges = planMomentAppend(source, original.fps, 0.0, chosen, review.trims)
+                val format = if (options.aspect == "source" || options.fps == 0)
+                    sourceVideoFormat(api.request(JSONObject().put("method", "media.probe").put("path", file.absolutePath)) as JSONObject) else null
+                val rateNum = if (options.fps > 0) options.fps.toLong() else checkNotNull(format).rateNum
+                val rateDen = if (options.fps > 0) 1L else checkNotNull(format).rateDen
+                val ranges = planMomentAppend(source, rateNum.toDouble() / rateDen, 0.0, chosen, review.trims)
                 var completed = 0
                 for (range in ranges) {
                     if (batchCancel) break
@@ -587,10 +598,10 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                 "portrait" -> 1080 to 1920
                                 "landscape" -> 1920 to 1080
                                 "square" -> 1080 to 1080
-                                else -> original.width to original.height
+                                else -> checkNotNull(format).let { it.width to it.height }
                             }
                             val created = api.createProject(app.projectsDir.absolutePath, name, width, height,
-                                original.rateNum, original.rateDen)
+                                rateNum, rateDen)
                             check(created != path && api.get(created).name == name) { "Could not identify created project." }
                             target = created
                             if (externalOwner?.startsWith("queue-") == true) app.clipQueue.markRendering(created)
@@ -607,7 +618,12 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                 kotlin.math.abs(clip.duration - range.duration) < 1.0 / output.fps) { "Output source range differs." }
                             val spoken = captionWindow(correctedLines(review.lines, draft), clip.sourceStart - source.offset, clip.duration)
                             val cues = clipCues(spoken, clip.duration)
-                            val slots = planBroll(options.assets, clip.duration, cues, options.autoBroll, completed)
+                            val labels = withContext(Dispatchers.IO) {
+                                options.assets.associateWith { asset ->
+                                    runCatching { JSONObject(File(asset + ".source.json").readText()).optString("tags") }.getOrDefault("")
+                                }
+                            }
+                            val slots = planBroll(options.assets, clip.duration, cues, options.autoBroll, completed, spoken, labels)
                             if (slots.isNotEmpty()) {
                                 val newLane = api.apply(created, Commands.addTrack(bottom = false))
                                 val laneId = newLane.createdId ?: newLane.tracks.last().id
@@ -671,12 +687,15 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             } else 1.0
                             val baseScale = if (options.reframe == "fit") 1.0 else cover
                             var faceKeys: List<FancamTransformKey> = emptyList()
-                            if (options.reframe == "face") {
+                            if (options.reframe in setOf("face", "dominant")) {
                                 try {
                                     state.update { it.copy(stage = "Batch tracking face " + (completed + 1) + "/" + ranges.size) }
                                     faceKeys = withContext(Dispatchers.IO) {
                                         val start = clip.sourceStart
                                         val end = start + clip.duration
+                                        val result = if (options.reframe == "dominant") lacakWajahDominan(file.absolutePath, start, end) {
+                                            if (batchCancel) throw CancellationException("Batch paused")
+                                        } else {
                                         var config: FancamConfig? = null
                                         for (fraction in listOf(.15, .5, .8)) {
                                             if (batchCancel) throw CancellationException("Batch paused")
@@ -688,8 +707,9 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                             } finally { frame.bitmap.recycle() }
                                         }
                                         val selectedFace = config ?: error("No face detected")
-                                        val result = lacakFancam(file.absolutePath, start, end, selectedFace) {
+                                        lacakFancam(file.absolutePath, start, end, selectedFace) {
                                             if (batchCancel) throw CancellationException("Batch paused")
+                                        }
                                         }
                                         planFancamTransformKeys(start, end, result.width, result.height, output.width, output.height, 1.0, result.path::at)
                                     }
@@ -745,7 +765,9 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             api.open(existingPath)
                         }
                         val saved = checkNotNull(existing)
-                        val publishedStillPresent = saved.published.isNotBlank() && withContext(Dispatchers.IO) {
+                        val projectPath = checkNotNull(target)
+                        val revision = withContext(Dispatchers.IO) { projectRevision(File(projectPath)) }
+                        val publishedStillPresent = saved.matchesPublishedRevision(revision) && withContext(Dispatchers.IO) {
                             runCatching {
                                 app.contentResolver.openFileDescriptor(android.net.Uri.parse(saved.published), "r")?.use {
                                     it.statSize != 0L
@@ -753,7 +775,6 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             }.getOrDefault(false)
                         }
                         if (options.export && !batchCancel && !publishedStillPresent) {
-                            val projectPath = checkNotNull(target)
                             val output = api.get(projectPath)
                             state.update { it.copy(stage = "Batch export ${completed + 1}/${ranges.size}") }
                             app.exports.dismiss()
@@ -780,7 +801,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             if (published == null) {
                                 error("Output was rendered but could not be published. Open the separate project to export again.")
                             }
-                            state.update { st -> st.copy(outputs = st.outputs.map { if (it == saved) it.copy(published = published) else it }) }
+                            state.update { st -> st.copy(outputs = st.outputs.map { if (it == saved) it.copy(published = published, publishedRevision = revision) else it }) }
                             checkpoint()
                         }
                         completed++
@@ -923,6 +944,22 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
     val editing by editor.ui.collectAsStateWithLifecycle()
     val store = editor.models
     val models by store.state.collectAsStateWithLifecycle()
+    val notificationContext = LocalContext.current
+    var notificationAsked by remember { mutableStateOf(false) }
+    var afterNotification by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        val action = afterNotification
+        afterNotification = null
+        action?.invoke()
+    }
+    fun startAnalysisAction(action: () -> Unit) {
+        if (!notificationAsked && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(notificationContext, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationAsked = true
+            afterNotification = action
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else action()
+    }
     val view = editing.view
     val source = state.source
     val clips = view?.clips.orEmpty().filter { view?.let { v -> AutoClipSource.capture(v, it.id) } != null }
@@ -998,13 +1035,13 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
         AlertDialog(onDismissRequest = store::dismissError, text = { Text(message) },
             confirmButton = { TextButton(onClick = store::dismissError) { Text(stringResource(R.string.phoneCommon_ok)) } })
     }
-    if (stockPicker) PixabayPickerDialog(initialQuery = clipCues(state.lines, source?.length ?: 0.0).firstOrNull()?.keyword.orEmpty(), onClose = { stockPicker = false }, onPicked = { changeRender(render.copy(broll = "", brollPaths = (render.assets + it.absolutePath).distinct().take(10))); stockPicker = false })
+    if (stockPicker) PixabayPickerDialog(initialQuery = suggestedStockQueries(state.lines).firstOrNull() ?: clipCues(state.lines, source?.length ?: 0.0).firstOrNull()?.keyword.orEmpty(), onClose = { stockPicker = false }, onPicked = { changeRender(render.copy(broll = "", brollPaths = (render.assets + it.absolutePath).distinct().take(10))); stockPicker = false })
     val pick = view?.let { v -> clipId?.let { AutoClipSource.capture(v, it) } }
     if (confirmClearBatch) AlertDialog(onDismissRequest = { confirmClearBatch = false },
-        title = { Text("Clear incomplete batch plan?") },
-        text = { Text("This only forgets the pending job. All existing projects and exports are kept.") },
-        confirmButton = { TextButton(onClick = { confirmClearBatch = false; model.clearBatch() }) { Text("Clear plan") } },
-        dismissButton = { TextButton(onClick = { confirmClearBatch = false }) { Text("Cancel") } })
+        title = { Text(stringResource(R.string.phoneAiClip_clearIncompleteBatchPlan)) },
+        text = { Text(stringResource(R.string.phoneAiClip_thisOnlyForgetsThePending)) },
+        confirmButton = { TextButton(onClick = { confirmClearBatch = false; model.clearBatch() }) { Text(stringResource(R.string.phoneAiClip_clearPlan)) } },
+        dismissButton = { TextButton(onClick = { confirmClearBatch = false }) { Text(stringResource(R.string.phoneAiClip_cancel)) } })
     automaticCount?.let { n ->
         AlertDialog(onDismissRequest = { automaticCount = null },
             title = { Text("Run automatic Top $n?") },
@@ -1014,9 +1051,11 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                 val selectedSource = pick ?: return@TextButton
                 val duration = target
                 editor.stopMomentPreview()
-                model.startAutomatic(editor, selectedSource, speechModel, language, AutomaticPipeline(duration, n, render.copy(export = true)), transcriptPlan, momentPlan)
-            }) { Text("Run") } },
-            dismissButton = { TextButton(onClick = { automaticCount = null }) { Text("Cancel") } })
+                startAnalysisAction {
+                    model.startAutomatic(editor, selectedSource, speechModel, language, AutomaticPipeline(duration, n, render.copy(export = true)), transcriptPlan, momentPlan)
+                }
+            }) { Text(stringResource(R.string.phoneAiClip_run)) } },
+            dismissButton = { TextButton(onClick = { automaticCount = null }) { Text(stringResource(R.string.phoneAiClip_cancel)) } })
     }
     editMoment?.let { moment ->
         val actual = moment.withTrim(state.trims[moment.id], source?.length)
@@ -1037,43 +1076,43 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                 Text(state.stage, color = ConcatColors.fg)
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             } else if (source == null) {
-                Text("Video", style = ConcatType.heading)
-                if (clips.isEmpty()) Text("Import a video at normal speed.", color = ConcatColors.fgMuted)
+                Text(stringResource(R.string.phoneAiClip_video), style = ConcatType.heading)
+                if (clips.isEmpty()) Text(stringResource(R.string.phoneAiClip_importAVideoAtNormal), color = ConcatColors.fgMuted)
                 clips.forEach { clip ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         RadioButton(clipId == clip.id, { clipId = clip.id }, enabled = !busy)
                         Text(clip.name.ifBlank { "Video" } + " · " + timecode(clip.duration, view?.fps ?: 30.0))
                     }
                 }
-                PlanPicker("Speech provider", defaultTranscript, transcriptPlan, !busy) { transcriptPlan = it }
-                PlanPicker("Moment ranking provider", defaultMoment, momentPlan, !busy) { momentPlan = it }
+                PlanPicker(stringResource(R.string.phoneAiClip_speechProvider), defaultTranscript, transcriptPlan, !busy) { transcriptPlan = it }
+                PlanPicker(stringResource(R.string.phoneAiClip_momentRankingProvider), defaultMoment, momentPlan, !busy) { momentPlan = it }
                 if (transcriptPlan.remote) {
                     Text("Remote ASR · " + transcriptPlan.routes.filter { it.enabled }.joinToString { it.label }.ifBlank { "No active route" },
                         color = ConcatColors.accent, style = ConcatType.label)
-                    Text("Audio will be sent to your configured provider.", color = ConcatColors.fgMuted)
+                    Text(stringResource(R.string.phoneAiClip_audioWillBeSentTo), color = ConcatColors.fgMuted)
                 }
                 Text(stringResource(R.string.common_language), style = ConcatType.heading)
                 SpeechLanguagePicker(languageOptions, language, enabled = !busy) { language = it }
-                Text(if (transcriptPlan.remote) "Local speech model (fallback)" else "Local speech model", style = ConcatType.heading)
-                Text("For Bahasa Indonesia or Auto, select a multilingual model. Q5_1 models use less storage than full models.", color = ConcatColors.fgMuted)
+                Text(if (transcriptPlan.remote) stringResource(R.string.phoneAiClip_localSpeechModelFallback) else stringResource(R.string.phoneAiClip_localSpeechModel), style = ConcatType.heading)
+                Text(stringResource(R.string.phoneAiClip_forBahasaIndonesiaOrAuto), color = ConcatColors.fgMuted)
                 if (!models.loaded) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 ModelPicker(models.info.transcribers, speechModel, models.downloads, { speechModel = it.id }, store::download,
                     enabled = !busy, canSelect = { it.supportsAutoClipLanguage(language) })
                 if (!localReady && (!transcriptPlan.remote || transcriptPlan.fallbackLocal)) {
-                    Text("Download a compatible local model to continue.", color = ConcatColors.warn)
+                    Text(stringResource(R.string.phoneAiClip_downloadACompatibleLocalModel), color = ConcatColors.warn)
                 }
                 if (models.loaded && models.info.transcribers.isEmpty()) {
-                    OutlinedButton(onClick = store::refresh) { Text("Reload models") }
+                    OutlinedButton(onClick = store::refresh) { Text(stringResource(R.string.phoneAiClip_reloadModels)) }
                 }
-                Button(onClick = { if (pick != null) model.start(pick, speechModel, language, transcriptPlan = transcriptPlan, momentPlan = momentPlan, jobOptions = render, target = target, count = count) },
+                Button(onClick = { if (pick != null) startAnalysisAction { model.start(pick, speechModel, language, transcriptPlan = transcriptPlan, momentPlan = momentPlan, jobOptions = render, target = target, count = count) } },
                     enabled = !busy && pick != null && readyToTranscribe,
-                    modifier = Modifier.fillMaxWidth()) { Text("Transcribe video") }
-                OutlinedButton(onClick = { batchOptions = !batchOptions }) { Text(if (batchOptions) "Hide render settings" else "Configure render") }
+                    modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiClip_transcribeVideo)) }
+                OutlinedButton(onClick = { batchOptions = !batchOptions }) { Text(if (batchOptions) stringResource(R.string.phoneAiClip_hideRenderSettings) else stringResource(R.string.phoneAiClip_configureRender)) }
                 if (batchOptions) ClipRenderOptions(render, !busy && !brollLoading, ::changeRender, {
                     brollPicker.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                }, { stockPicker = true })
-                Text("Automatic pipeline", style = ConcatType.heading)
-                Text("Transcribe → rank → separate projects → export. Uses your chosen providers and render settings.", color = ConcatColors.fgMuted)
+                }, { stockPicker = true }, previewSource = pick?.path?.let { if (File(it).isAbsolute) it else File(editor.path, it).absolutePath })
+                Text(stringResource(R.string.phoneAiClip_automaticPipeline), style = ConcatType.heading)
+                Text(stringResource(R.string.phoneAiClip_transcribeRankSeparateProjectsExport), color = ConcatColors.fgMuted)
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(15, 30, 45, 60, 90).forEach { seconds ->
                         FilterChip(target == seconds.toDouble(), { target = seconds.toDouble() }, label = { Text("${seconds}s") }, enabled = !busy)
@@ -1095,22 +1134,22 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                         LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth())
                     }
                     if (state.stage !in listOf("Adding moments", "Adding captions", "Recovering last append", "Loading review")) {
-                        TextButton(onClick = model::cancel) { Text("Cancel") }
+                        TextButton(onClick = model::cancel) { Text(stringResource(R.string.phoneAiClip_cancel)) }
                     }
                 } else {
-                    if (!sourceValid) Text("The original source clip was changed or removed. Restore it with Undo or start a new analysis.", color = ConcatColors.warn)
+                    if (!sourceValid) Text(stringResource(R.string.phoneAiClip_theOriginalSourceClipWas), color = ConcatColors.warn)
                     if (needsRecovery) {
-                        Text("A previous append must be recovered before adding more moments.", color = ConcatColors.warn)
+                        Text(stringResource(R.string.phoneAiClip_aPreviousAppendMustBe), color = ConcatColors.warn)
                         OutlinedButton(onClick = { view?.let { model.reconcile(editor, it) } },
-                            enabled = view?.timelineId == source.timeline && !editing.busy) { Text("Retry recovery") }
+                            enabled = view?.timelineId == source.timeline && !editing.busy) { Text(stringResource(R.string.phoneAiClip_retryRecovery)) }
                     } else if (state.lines.isEmpty()) {
-                        Text("No completed transcript is available.", color = ConcatColors.fgMuted)
-                        if (state.automatic == null) Button(onClick = model::resumeTranscription, enabled = canReview) { Text("Resume transcription") }
+                        Text(stringResource(R.string.phoneAiClip_noCompletedTranscriptIsAvailable), color = ConcatColors.fgMuted)
+                        if (state.automatic == null) Button(onClick = model::resumeTranscription, enabled = canReview) { Text(stringResource(R.string.phoneAiClip_resumeTranscription)) }
                     } else {
                         if (state.transcriptProvider.isNotBlank()) Text("Transcript · ${state.transcriptProvider}", color = ConcatColors.fgMuted)
                         Text(if (momentPlan.remote) "Remote ranking · " + momentPlan.routes.filter { it.enabled }.joinToString { it.label }.ifBlank { "No active route" } else "Local ranking",
                             color = ConcatColors.fgMuted, style = ConcatType.label)
-                        Text("Target duration", style = ConcatType.heading)
+                        Text(stringResource(R.string.phoneAiClip_targetDuration), style = ConcatType.heading)
                         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(15, 30, 45, 60, 90).forEach { seconds ->
@@ -1120,7 +1159,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                         }
                         Text("Maximum clips: $count")
                         Slider(count.toFloat(), { count = it.toInt() }, valueRange = 1f..6f, steps = 4, enabled = canReview)
-                        Button(onClick = { model.rank(target, count) }, enabled = canReview) { Text("Find moments") }
+                        Button(onClick = { model.rank(target, count) }, enabled = canReview) { Text(stringResource(R.string.phoneAiClip_findMoments)) }
                         OutlinedButton(onClick = {
                             editor.stopMomentPreview()
                             model.rank(target, count) { ranked ->
@@ -1135,15 +1174,15 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                     state.automatic?.let { automatic ->
                         Text("Saved automatic pipeline · Top ${automatic.count}", style = ConcatType.heading)
                         Button(onClick = { editor.stopMomentPreview(); model.resumeAutomatic(editor) },
-                            enabled = canResumeBatch, modifier = Modifier.fillMaxWidth()) { Text("Resume automatic pipeline") }
-                        TextButton(onClick = model::clearAutomatic, enabled = !busy) { Text("Continue manually instead") }
+                            enabled = canResumeBatch, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiClip_resumeAutomaticPipeline)) }
+                        TextButton(onClick = model::clearAutomatic, enabled = !busy) { Text(stringResource(R.string.phoneAiClip_continueManuallyInstead)) }
                     }
                     state.batch?.let { batch ->
                         Text("Saved batch · ${batch.ids.size} planned outputs", style = ConcatType.heading)
-                        Text("Resume uses the saved trim and options. Completed identical outputs are reused.", color = ConcatColors.fgMuted)
+                        Text(stringResource(R.string.phoneAiClip_resumeUsesTheSavedTrim), color = ConcatColors.fgMuted)
                         Button(onClick = { editor.stopMomentPreview(); model.resumeBatch(editor) },
-                            enabled = canResumeBatch, modifier = Modifier.fillMaxWidth()) { Text("Resume batch") }
-                        TextButton(onClick = { confirmClearBatch = true }, enabled = !busy) { Text("Clear saved batch plan") }
+                            enabled = canResumeBatch, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiClip_resumeBatch)) }
+                        TextButton(onClick = { confirmClearBatch = true }, enabled = !busy) { Text(stringResource(R.string.phoneAiClip_clearSavedBatchPlan)) }
                     }
                     if (state.candidates.isNotEmpty()) {
                         Text("Review moments · ${selected.size} selected", style = ConcatType.heading)
@@ -1183,7 +1222,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                         .background(ConcatColors.well), contentAlignment = Alignment.Center) {
                                         if (thumb != null) Image(thumb, "Moment ${index + 1} thumbnail",
                                             Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-                                        else Text("Preview", color = ConcatColors.fgMuted, style = ConcatType.caption)
+                                        else Text(stringResource(R.string.phoneAiClip_preview), color = ConcatColors.fgMuted, style = ConcatType.caption)
                                     }
                                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                         Text((state.drafts[moment.id]?.title ?: moment.title).ifBlank { "Moment ${index + 1}" },
@@ -1203,18 +1242,18 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                     color = ConcatColors.accent, style = ConcatType.caption)
                                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     TextButton(enabled = canReview && preview != null,
-                                        onClick = { preview?.let { editor.playMomentPreview(it.first, it.second, loop = true) } }) { Text("Play") }
+                                        onClick = { preview?.let { editor.playMomentPreview(it.first, it.second, loop = true) } }) { Text(stringResource(R.string.phoneAiClip_play)) }
                                     TextButton(enabled = canReview && preview != null,
-                                        onClick = { preview?.let { editor.scrubTo(it.first) } }) { Text("Start") }
+                                        onClick = { preview?.let { editor.scrubTo(it.first) } }) { Text(stringResource(R.string.phoneAiClip_start)) }
                                     TextButton(enabled = canReview && preview != null,
-                                        onClick = { preview?.let { editor.scrubTo(it.second) } }) { Text("End") }
+                                        onClick = { preview?.let { editor.scrubTo(it.second) } }) { Text(stringResource(R.string.phoneAiClip_end)) }
                                     TextButton(enabled = canReview && !added,
                                         onClick = { expanded = if (expanded == moment.id) null else moment.id }) {
                                         Text(if (expanded == moment.id) "Done" else "Trim")
                                     }
                                 }
                                 if (expanded == moment.id && !added) {
-                                    Text("Trim across the source. Start/End show the native timeline frame.", color = ConcatColors.fgMuted, style = ConcatType.label)
+                                    Text(stringResource(R.string.phoneAiClip_trimAcrossTheSourceStart), color = ConcatColors.fgMuted, style = ConcatType.label)
                                     val lower = minOf(actual.start, (moment.start - 30).coerceAtLeast(0.0))
                                     val upper = maxOf(actual.end, (moment.end + 30).coerceAtMost(source.length))
                                     val span = upper - lower
@@ -1226,42 +1265,44 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                             }.isSuccess) model.setTrim(moment, next)
                                         }, onValueChangeFinished = model::persistReview, enabled = canReview)
                                     Row(Modifier.horizontalScroll(rememberScrollState())) {
-                                        TextButton(onClick = { model.setTrim(moment, MomentTrim((actual.start - 3).coerceAtLeast(0.0), actual.end)) }, enabled = canReview) { Text("Start -3s") }
-                                        TextButton(onClick = { model.setTrim(moment, MomentTrim(actual.start, (actual.end + 3).coerceAtMost(source.length))) }, enabled = canReview) { Text("End +3s") }
-                                        TextButton(onClick = { editMoment = moment }, enabled = canReview) { Text("Edit title / captions") }
+                                        TextButton(onClick = { model.setTrim(moment, MomentTrim((actual.start - 3).coerceAtLeast(0.0), actual.end)) }, enabled = canReview) { Text(stringResource(R.string.phoneAiClip_start3s)) }
+                                        TextButton(onClick = { model.setTrim(moment, MomentTrim(actual.start, (actual.end + 3).coerceAtMost(source.length))) }, enabled = canReview) { Text(stringResource(R.string.phoneAiClip_end3s)) }
+                                        TextButton(onClick = { editMoment = moment }, enabled = canReview) { Text(stringResource(R.string.phoneAiClip_editTitleCaptions)) }
                                     }
                                     TextButton(enabled = canReview && trim != null, onClick = {
                                         model.setTrim(moment, null); model.persistReview()
-                                    }) { Text("Reset trim") }
+                                    }) { Text(stringResource(R.string.phoneAiClip_resetTrim)) }
                                 }
                             }
                         }
                         Button(onClick = { editor.stopMomentPreview(); model.append(editor, selected) {} },
                             enabled = canReview && selected.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
-                            Text("Append selected to timeline")
+                            Text(stringResource(R.string.phoneAiClip_appendSelectedToTimeline))
                         }
                         OutlinedButton(onClick = { batchOptions = !batchOptions },
                             enabled = canReview && selected.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
-                            Text(if (batchOptions) "Hide separate output options" else "Separate projects / batch export")
+                            Text(if (batchOptions) stringResource(R.string.phoneAiClip_hideSeparateOutputOptions) else stringResource(R.string.phoneAiClip_separateProjectsBatchExport))
                         }
                         if (batchOptions) {
-                            Text("Each selected moment becomes its own editable project. Original source is untouched. Existing outputs for identical trims and options are reused.", color = ConcatColors.fgMuted)
+                            Text(stringResource(R.string.phoneAiClip_eachSelectedMomentBecomesIts), color = ConcatColors.fgMuted)
                             ClipRenderOptions(render, canReview && !brollLoading, ::changeRender, {
                                 brollPicker.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageAndVideo))
-                            }, { stockPicker = true })
-                            if (brollLoading) Text("Reading B-roll…")
+                            }, { stockPicker = true }, previewSource = source.path.let { if (File(it).isAbsolute) it else File(editor.path, it).absolutePath },
+                                previewTitle = selected.firstOrNull()?.let { state.drafts[it.id]?.title ?: it.title }.orEmpty(),
+                                previewCaption = selected.firstOrNull()?.text.orEmpty())
+                            if (brollLoading) Text(stringResource(R.string.phoneAiClip_readingBRoll))
                             brollError?.let { Text(it, color = ConcatColors.warn) }
                             OutlinedButton(onClick = {
                                 editor.stopMomentPreview()
                                 model.separateOutputs(editor, selected, false, render.captions, render.style, render.placement, render.title, render.watermark, render.zoom,
                                     optionsOverride = render.copy(export = false))
-                            }, enabled = canReview && selected.isNotEmpty() && !brollLoading, modifier = Modifier.fillMaxWidth()) { Text("Create separate projects") }
+                            }, enabled = canReview && selected.isNotEmpty() && !brollLoading, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiClip_createSeparateProjects)) }
                             Button(onClick = {
                                 editor.stopMomentPreview()
                                 model.separateOutputs(editor, selected, true, render.captions, render.style, render.placement, render.title, render.watermark, render.zoom,
                                     optionsOverride = render.copy(export = true))
-                            }, enabled = canReview && selected.isNotEmpty() && !brollLoading, modifier = Modifier.fillMaxWidth()) { Text("Create and export selected") }
-                            Text("Uses the selected render settings. Published files go to Movies/Concat.", color = ConcatColors.fgMuted)
+                            }, enabled = canReview && selected.isNotEmpty() && !brollLoading, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiClip_createAndExportSelected)) }
+                            Text(stringResource(R.string.phoneAiClip_usesTheSelectedRenderSettings), color = ConcatColors.fgMuted)
                         }
                         if (state.outputs.isNotEmpty()) {
                             Text("Separate outputs · ${state.outputs.size}", style = ConcatType.heading)
@@ -1271,7 +1312,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                     .background(ConcatColors.raised).padding(8.dp)) {
                                     Text(File(output.project).name,
                                         color = ConcatColors.fg, style = ConcatType.heading)
-                                    Text(if (output.published.isNotBlank()) "Exported · editable project" else "Editable project · open from Home",
+                                    Text(if (output.published.isNotBlank()) stringResource(R.string.phoneAiClip_exportedEditableProject) else stringResource(R.string.phoneAiClip_editableProjectOpenFromHome),
                                         color = ConcatColors.fgMuted, style = ConcatType.label)
                                     if (output.note.isNotBlank()) Text(output.note, color = ConcatColors.warn)
                                     if (output.published.isNotBlank()) Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1282,7 +1323,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                                     .setDataAndType(uri, "video/mp4")
                                                     .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION))
                                             }.onFailure { outputError = "The exported video is unavailable." }
-                                        }) { Text("Play export") }
+                                        }) { Text(stringResource(R.string.phoneAiClip_playExport)) }
                                         TextButton(onClick = {
                                             runCatching {
                                                 val intent = android.content.Intent(android.content.Intent.ACTION_SEND)
@@ -1291,14 +1332,14 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                                     .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                                 activityContext.startActivity(android.content.Intent.createChooser(intent, "Share exported moment"))
                                             }.onFailure { outputError = "Could not share this export." }
-                                        }) { Text("Share") }
+                                        }) { Text(stringResource(R.string.phoneAiClip_share)) }
                                     }
                                 }
                             }
                         }
                         if (state.receipts.values.any { it in actualIds }) {
-                            Text("Captions for added moments", style = ConcatType.heading)
-                            Text("Reuse the actual transcript, trimmed to each clip. Existing captions are skipped.", color = ConcatColors.fgMuted)
+                            Text(stringResource(R.string.phoneAiClip_captionsForAddedMoments), style = ConcatType.heading)
+                            Text(stringResource(R.string.phoneAiClip_reuseTheActualTranscriptTrimmed), color = ConcatColors.fgMuted)
                             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 listOf("classic", "highlight", "karaoke", "pop", "flash", "box", "subtle").forEach { name ->
                                     FilterChip(captionStyle == "concat.$name", { captionStyle = "concat.$name" },
@@ -1312,12 +1353,12 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                 }
                             }
                             OutlinedButton(onClick = { model.captionAdded(editor, captionStyle, captionPlacement, "medium") },
-                                enabled = canReview, modifier = Modifier.fillMaxWidth()) { Text("Add captions to appended clips") }
+                                enabled = canReview, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiClip_addCaptionsToAppendedClips)) }
                         }
-                        Text("The original source and timeline are preserved. Added clips can be edited or undone normally.",
+                        Text(stringResource(R.string.phoneAiClip_theOriginalSourceAndTimeline),
                             color = ConcatColors.fgMuted, style = ConcatType.label)
                     }
-                    OutlinedButton(onClick = model::reset, enabled = !busy && !needsRecovery && state.batch == null && state.automatic == null) { Text("New analysis") }
+                    OutlinedButton(onClick = model::reset, enabled = !busy && !needsRecovery && state.batch == null && state.automatic == null) { Text(stringResource(R.string.phoneAiClip_newAnalysis)) }
                 }
             }
             state.error?.let { Text(it, color = ConcatColors.warn) }

@@ -153,3 +153,29 @@ internal fun planFancamTransformKeys(
         FancamTransformKey(at,scale,((0.5-cx)*width).coerceIn(-3.0,3.0),((0.5-cy)*height).coerceIn(-3.0,3.0))
     }
 }
+
+/** Scene/dominance-aware automatic reframing. Hold the subject through brief detection loss,
+ * and switch only after a new dominant face persists (no speaker/identity inference). */
+fun trackDominantFaces(frames: List<FaceFrame>): FancamPath {
+    require(frames.isNotEmpty() && frames.zipWithNext().all { (a, b) -> a.time < b.time })
+    val first = frames.firstOrNull { it.faces.isNotEmpty() } ?: error("No face detected")
+    var chosen = first.faces[primaryFaceIndex(first.faces)]
+    var pending: FaceBox? = null
+    var pendingCount = 0
+    var camera = FacePosition(chosen.cx, chosen.cy)
+    val positions = frames.map { frame ->
+        val nearby = frame.faces.minByOrNull { distance(it, chosen) + sizePenalty(it, chosen) * .35 }
+            ?.takeIf { distance(it, chosen) <= .20 && it.area / chosen.area in .3..3.0 }
+        val best = primaryFaceIndex(frame.faces).takeIf { it >= 0 }?.let { frame.faces[it] }
+        if (nearby != null) chosen = nearby
+        if (best != null && (nearby == null || (distance(best, nearby) > .18 && best.area > nearby.area * 1.6))) {
+            pendingCount = if (pending?.let { distance(it, best) < .15 } == true) pendingCount + 1 else 1
+            pending = best
+            if (pendingCount >= 3) { chosen = best; pending = null; pendingCount = 0 }
+        } else { pending = null; pendingCount = 0 }
+        val blend = .32
+        camera = FacePosition(camera.x + (chosen.cx - camera.x) * blend, camera.y + (chosen.cy - camera.y) * blend)
+        camera
+    }
+    return FancamPath(frames.map { it.time }.toDoubleArray(), positions)
+}

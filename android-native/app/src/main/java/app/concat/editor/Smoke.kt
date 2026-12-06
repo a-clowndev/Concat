@@ -5,6 +5,8 @@ package app.concat.editor
 
 import android.util.Log
 import app.concat.editor.api.Commands
+import app.concat.editor.ai.jobs.ClipJobStatus
+import app.concat.editor.media.ProjectArchive
 import app.concat.editor.api.ClipKind
 import app.concat.editor.api.CaptionSegment
 import app.concat.editor.ui.editor.SpeechLine
@@ -60,6 +62,7 @@ object Smoke {
                     addOption("--version")
                 }).out.trim()
                 check(Regex("""[0-9]{4}\.[0-9]{2}\.[0-9]{2}.*""").matches(version)) { "Bundled media resolver failed." }
+                com.yausername.ffmpeg.FFmpeg.getInstance().init(app)
                 Log.i(TAG, "smoke: bundled offline media resolver ready ($version)")
                 val transcribers = app.api.models().transcribers
                 mapOf("tiny-q5_1" to 32152673L, "base-q5_1" to 59707625L, "small-q5_1" to 190085487L).forEach { (id, size) ->
@@ -141,7 +144,7 @@ object Smoke {
                     val timed = listOf(SpeechLine(.6, 1.3, "Tips penting",
                         listOf(TimedSpeechWord(.6, .85, "Tips"), TimedSpeechWord(.9, 1.3, "penting"))))
                     val opts = defaultClipOptions().copy(export = false, title = true, progress = true, hookZoom = true,
-                        autoEmoji = true, resolution = 720)
+                        autoEmoji = true, resolution = 720, fps = 30)
                     val draft = MomentDraft("Corrected title", mapOf(CaptionEditKey(0, 0) to "Info"))
                     val checkpoint = AutoClipReviewStore.forProject(app.filesDir, path)
                     withContext(Dispatchers.IO) {
@@ -174,7 +177,66 @@ object Smoke {
                         if (!controller.state.value.running) controller.releaseQueueController()
                         app.analysis.finish(owner)
                     }
+                    // Unlike the controller-only smoke, this exercises the persisted queue claim,
+                    // native project recovery, MediaStore publication, and edited-project re-export.
+                    val queue = app.clipQueue
+                    val jobId = queue.smokeEnqueueReview(path, clip, opts)
+                    suspend fun awaitJob() {
+                        val job = withTimeout(90_000) { queue.jobs.first { jobs -> jobs.any { it.id == jobId &&
+                            it.status in setOf(ClipJobStatus.COMPLETE, ClipJobStatus.FAILED, ClipJobStatus.PAUSED) } }.first { it.id == jobId } }
+                        check(job.status == ClipJobStatus.COMPLETE) { job.error }
+                        withTimeout(10_000) { queue.running.first { !it } }
+                    }
+                    awaitJob()
+                    val first = withContext(Dispatchers.IO) { checkpoint.load().outputs.single() }
+                    check(first.published.isNotBlank() && first.matchesPublishedRevision(projectRevision(File(first.project))))
+                    val edited = app.api.open(first.project)
+                    app.api.apply(first.project, Commands.addTextClip(0.0,
+                        Commands.textStyle("Updated after export", 0.05, "#FFFFFF"), duration = .5))
+                    app.api.save(first.project)
+                    app.api.close(first.project, save = false)
+                    check(!first.matchesPublishedRevision(projectRevision(File(first.project))))
+                    queue.exportSelected(jobId)
+                    awaitJob()
+                    val latest = withContext(Dispatchers.IO) { checkpoint.load().outputs.single() }
+                    check(latest.project == first.project && latest.published != first.published)
+                    check(latest.matchesPublishedRevision(projectRevision(File(latest.project))))
+                    check(app.contentResolver.openFileDescriptor(android.net.Uri.parse(latest.published), "r")?.use { it.statSize > 0 } == true)
+                    Log.i(TAG, "smoke: persistent queue MP4 publication and revision-aware re-export passed")
+                    // Round-trip a real native project and ensure the media points to the restored folder.
+                    val zip = java.io.ByteArrayOutputStream()
+                    ProjectArchive.backup(app.api, latest.project, zip)
+                    val restoredPath = ProjectArchive.restore(app.api, app.projectsDir, zip.toByteArray().inputStream())
+                    val restoredProject = app.api.open(restoredPath)
+                    try {
+                        check(restoredProject.clips.size > edited.clips.size)
+                        check(restoredProject.media.all { it.path.isBlank() || (it.path.startsWith(restoredPath + "/") && File(it.path).isFile) })
+                    } finally { app.api.close(restoredPath, save = false) }
+                    Log.i(TAG, "smoke: native project archive restore and media relink passed")
+                    val speechFixture = folders.firstNotNullOfOrNull { folder ->
+                        folder.listFiles()?.firstOrNull { it.isFile && it.nameWithoutExtension == "smoke-asr" }
+                    }
+                    if (speechFixture != null) {
+                        val speechJobId = queue.smokeEnqueueSource(speechFixture)
+                        val result = withTimeout(420_000) {
+                            queue.jobs.first { jobs -> jobs.any { it.id == speechJobId &&
+                                it.status in setOf(ClipJobStatus.COMPLETE, ClipJobStatus.FAILED, ClipJobStatus.PAUSED) } }
+                                .first { it.id == speechJobId }
+                        }
+                        check(result.status == ClipJobStatus.COMPLETE) { result.error }
+                        withTimeout(10_000) { queue.running.first { !it } }
+                        val review = withContext(Dispatchers.IO) { AutoClipReviewStore.forProject(app.filesDir, result.project).load() }
+                        check(review.language == "id" && review.speechModel == "tiny-q5_1")
+                        check(review.lines.any { it.text.isNotBlank() } && review.candidates.isNotEmpty())
+                        check(app.api.models().transcribers.any { it.id == "tiny-q5_1" && it.downloaded })
+                        check(review.outputs.any { output ->
+                            output.published.isNotBlank() && app.contentResolver.openFileDescriptor(android.net.Uri.parse(output.published), "r")
+                                ?.use { it.statSize > 0 } == true
+                        })
+                        Log.i(TAG, "smoke: real multilingual Whisper model download, Indonesian ASR, ranking and queue export passed")
+                    }
                 }
+                app.exports.dismiss()
                 app.exports.start(target, outputName, 1080, 1920, ExportChoice(720, null, ExportQuality.Smaller)).getOrThrow()
                 when (val end = app.exports.state.first { it is ExportState.Done || it is ExportState.Failed }) {
                     is ExportState.Done -> Log.i(TAG, "smoke: export finished: ${end.file} (${end.file.length()} bytes)")

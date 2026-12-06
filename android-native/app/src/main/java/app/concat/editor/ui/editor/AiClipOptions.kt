@@ -1,6 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 package app.concat.editor.ui.editor
 
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -13,6 +28,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.concat.editor.ai.providers.AiPlan
 import app.concat.editor.api.CaptionStyleCard
+import app.concat.editor.R
 import app.concat.editor.concat
 import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.theme.ConcatType
@@ -29,8 +45,8 @@ internal fun PlanPicker(label: String, default: AiPlan, selected: AiPlan, enable
             Text(if (!selected.remote) "Local (offline)" else selected.routes.filter { it.enabled }.joinToString { it.label }.ifBlank { "No active provider" })
         }
         DropdownMenu(open, onDismissRequest = { open = false }) {
-            DropdownMenuItem(text = { Text("Settings default") }, onClick = { open = false; onSelect(default) })
-            DropdownMenuItem(text = { Text("Local (offline)") }, onClick = { open = false; onSelect(AiPlan()) })
+            DropdownMenuItem(text = { Text(stringResource(R.string.phoneAiClip_settingsDefault)) }, onClick = { open = false; onSelect(default) })
+            DropdownMenuItem(text = { Text(stringResource(R.string.phoneAiClip_localOffline)) }, onClick = { open = false; onSelect(AiPlan()) })
             if (default.remote) default.routes.filter { it.enabled }.forEach { route ->
                 DropdownMenuItem(text = { Text(route.label + " · " + route.model) }, onClick = {
                     open = false; onSelect(default.copy(routes = listOf(route)))
@@ -38,7 +54,7 @@ internal fun PlanPicker(label: String, default: AiPlan, selected: AiPlan, enable
             }
         }
     }
-    if (selected.remote) Text("Uses your configured provider. Source audio or transcript is sent off-device; provider charges/quotas may apply.",
+    if (selected.remote) Text(stringResource(R.string.phoneAiClip_usesYourConfiguredProviderSource),
         color = ConcatColors.fgMuted, style = ConcatType.label)
 }
 
@@ -59,46 +75,112 @@ private fun OptionToggle(label: String, checked: Boolean, enabled: Boolean, chan
 }
 
 @Composable
-internal fun ClipRenderOptions(options: BatchOptions, enabled: Boolean, change: (BatchOptions) -> Unit, onGallery: () -> Unit, onStock: () -> Unit) {
+internal fun ClipRenderOptions(options: BatchOptions, enabled: Boolean, change: (BatchOptions) -> Unit, onGallery: () -> Unit, onStock: () -> Unit, previewSource: String? = null,
+    previewTitle: String = "", previewCaption: String = "") {
     val app = LocalContext.current.applicationContext.concat
     val locale = LocalContext.current.resources.configuration.locales[0].language
     var styles by remember { mutableStateOf(emptyList<CaptionStyleCard>()) }
     LaunchedEffect(locale) { styles = runCatching { app.api.captionStyles(locale) }.getOrDefault(emptyList()) }
-    ClipOptionChoices("Canvas", listOf("portrait" to "9:16", "landscape" to "16:9", "square" to "1:1", "source" to "Original"), options.aspect, enabled) { change(options.copy(aspect = it)) }
-    ClipOptionChoices("Reframe", listOf("fit" to "Full frame", "cover" to "Center fill", "face" to "Follow face"), options.reframe, enabled) { change(options.copy(reframe = it)) }
-    OptionToggle("Transcript captions", options.captions, enabled) { change(options.copy(captions = it)) }
+    ClipCompositionPreview(options, previewSource, previewTitle, previewCaption)
+    ClipOptionChoices(stringResource(R.string.phoneAiClip_canvas), listOf("portrait" to "9:16", "landscape" to "16:9", "square" to "1:1", "source" to stringResource(R.string.phoneAiClip_original)), options.aspect, enabled) { change(options.copy(aspect = it)) }
+    ClipOptionChoices(stringResource(R.string.phoneAiClip_reframe), listOf("fit" to stringResource(R.string.phoneAiClip_fullFrame), "cover" to stringResource(R.string.phoneAiClip_centerFill), "face" to stringResource(R.string.phoneAiClip_followFace), "dominant" to stringResource(R.string.phoneAiClip_dominantFaces)), options.reframe, enabled) { change(options.copy(reframe = it)) }
+    OptionToggle(stringResource(R.string.phoneAiClip_transcriptCaptions), options.captions, enabled) { change(options.copy(captions = it)) }
     if (options.captions) {
         if (styles.isNotEmpty() && enabled) CaptionStyleCards(styles, options.style) { change(options.copy(style = it)) }
-        else ClipOptionChoices("Caption style", listOf("classic", "highlight", "karaoke", "pop", "flash", "box", "subtle").map { "concat." + it to it },
+        else ClipOptionChoices(stringResource(R.string.phoneAiClip_captionStyle), listOf("classic", "highlight", "karaoke", "pop", "flash", "box", "subtle").map { "concat." + it to it },
             options.style, enabled) { change(options.copy(style = it)) }
-        ClipOptionChoices("Position", listOf("bottom", "middle", "top").map { it to it }, options.placement, enabled) { change(options.copy(placement = it)) }
-        ClipOptionChoices("Words on screen", CAPTION_LAYOUTS.map { it.first to stringResource(it.second) }, options.captionLayout, enabled) { change(options.copy(captionLayout = it)) }
-        OptionToggle("Highlight spoken keywords", options.keywordHighlight, enabled) { change(options.copy(keywordHighlight = it)) }
+        ClipOptionChoices(stringResource(R.string.phoneAiClip_position), listOf("bottom", "middle", "top").map { it to it }, options.placement, enabled) { change(options.copy(placement = it)) }
+        ClipOptionChoices(stringResource(R.string.phoneAiClip_wordsOnScreen), CAPTION_LAYOUTS.map { it.first to stringResource(it.second) }, options.captionLayout, enabled) { change(options.copy(captionLayout = it)) }
+        OptionToggle(stringResource(R.string.phoneAiClip_highlightSpokenKeywords), options.keywordHighlight, enabled) { change(options.copy(keywordHighlight = it)) }
     }
-    OptionToggle("Opening title", options.title, enabled) { change(options.copy(title = it)) }
-    OptionToggle("Timed emoji cues", options.autoEmoji, enabled) { change(options.copy(autoEmoji = it)) }
-    OptionToggle("Hook zoom", options.hookZoom, enabled) { change(options.copy(hookZoom = it)) }
-    OptionToggle("Gentle zoom", options.zoom, enabled) { change(options.copy(zoom = it)) }
-    OptionToggle("Animated progress bar", options.progress, enabled) { change(options.copy(progress = it)) }
-    OptionToggle("Intro / outro fade", options.fade, enabled) { change(options.copy(fade = it)) }
-    OutlinedTextField(options.watermark, { change(options.copy(watermark = it.take(60))) }, label = { Text("Watermark") }, enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth())
-    OutlinedTextField(options.emoji, { change(options.copy(emoji = it.take(20))) }, label = { Text("Custom emoji / text") }, enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth())
+    OptionToggle(stringResource(R.string.phoneAiClip_openingTitle), options.title, enabled) { change(options.copy(title = it)) }
+    OptionToggle(stringResource(R.string.phoneAiClip_timedEmojiCues), options.autoEmoji, enabled) { change(options.copy(autoEmoji = it)) }
+    OptionToggle(stringResource(R.string.phoneAiClip_hookZoom), options.hookZoom, enabled) { change(options.copy(hookZoom = it)) }
+    OptionToggle(stringResource(R.string.phoneAiClip_gentleZoom), options.zoom, enabled) { change(options.copy(zoom = it)) }
+    OptionToggle(stringResource(R.string.phoneAiClip_animatedProgressBar), options.progress, enabled) { change(options.copy(progress = it)) }
+    OptionToggle(stringResource(R.string.phoneAiClip_introOutroFade), options.fade, enabled) { change(options.copy(fade = it)) }
+    OutlinedTextField(options.watermark, { change(options.copy(watermark = it.take(60))) }, label = { Text(stringResource(R.string.phoneAiClip_watermark)) }, enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(options.emoji, { change(options.copy(emoji = it.take(20))) }, label = { Text(stringResource(R.string.phoneAiClip_customEmojiText)) }, enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth())
     Text("B-roll · " + options.assets.size + "/10", style = ConcatType.heading)
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = onGallery, enabled = enabled && options.assets.size < 10) { Text("Gallery") }
-        OutlinedButton(onClick = onStock, enabled = enabled && options.assets.size < 10) { Text("Pixabay") }
+        OutlinedButton(onClick = onGallery, enabled = enabled && options.assets.size < 10) { Text(stringResource(R.string.phoneAiClip_gallery)) }
+        OutlinedButton(onClick = onStock, enabled = enabled && options.assets.size < 10) { Text(stringResource(R.string.phoneAiClip_pixabay)) }
     }
     options.assets.forEach { path ->
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(java.io.File(path).name, modifier = Modifier.weight(1f), color = ConcatColors.fgMuted)
-            TextButton(enabled = enabled, onClick = { change(options.copy(broll = "", brollPaths = options.assets - path)) }) { Text("Remove") }
+            TextButton(enabled = enabled, onClick = { change(options.copy(broll = "", brollPaths = options.assets - path)) }) { Text(stringResource(R.string.phoneAiClip_remove)) }
         }
     }
-    OptionToggle("Automatic spoken-keyword / interval placements", options.autoBroll, enabled) { change(options.copy(autoBroll = it)) }
-    OptionToggle("B-roll sweep transition", options.brollTransition, enabled) { change(options.copy(brollTransition = it)) }
-    ClipOptionChoices("MP4 resolution", listOf(480, 720, 1080, 1440, 2160).map { it.toString() to "${it}p" }, options.resolution.toString(), enabled) { change(options.copy(resolution = it.toInt())) }
-    ClipOptionChoices("Frame rate", listOf(0, 24, 25, 30, 50, 60).map { it.toString() to if (it == 0) "Original" else "${it} fps" }, options.fps.toString(), enabled) { change(options.copy(fps = it.toInt())) }
-    ClipOptionChoices("Quality", listOf("Smaller", "Recommended", "Higher").map { it to it }, options.quality, enabled) { change(options.copy(quality = it)) }
+    OptionToggle(stringResource(R.string.phoneAiClip_automaticSpokenKeywordIntervalPlacements), options.autoBroll, enabled) { change(options.copy(autoBroll = it)) }
+    OptionToggle(stringResource(R.string.phoneAiClip_bRollSweepTransition), options.brollTransition, enabled) { change(options.copy(brollTransition = it)) }
+    ClipOptionChoices(stringResource(R.string.phoneAiClip_mp4Resolution), listOf(480, 720, 1080, 1440, 2160).map { it.toString() to "${it}p" }, options.resolution.toString(), enabled) { change(options.copy(resolution = it.toInt())) }
+    ClipOptionChoices(stringResource(R.string.phoneAiClip_frameRate), listOf(0, 24, 25, 30, 50, 60).map { it.toString() to if (it == 0) stringResource(R.string.phoneAiClip_original) else "${it} fps" }, options.fps.toString(), enabled) { change(options.copy(fps = it.toInt())) }
+    ClipOptionChoices(stringResource(R.string.phoneAiClip_quality), listOf("Smaller" to stringResource(R.string.phoneAiClip_smaller), "Recommended" to stringResource(R.string.phoneAiClip_recommended), "Higher" to stringResource(R.string.phoneAiClip_higher)), options.quality, enabled) { change(options.copy(quality = it)) }
+}
+
+/** A composition estimate over a real media frame, not a substitute for native render. */
+@Composable
+private fun ClipCompositionPreview(options: BatchOptions, source: String?, title: String, caption: String) {
+    val context = LocalContext.current
+    val bitmap by produceState<Bitmap?>(null, source) {
+        value = null
+        if (source != null) value = withContext(Dispatchers.IO) {
+            runCatching {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    if (source.startsWith("content://")) retriever.setDataSource(context, Uri.parse(source))
+                    else retriever.setDataSource(source)
+                    if (android.os.Build.VERSION.SDK_INT >= 27)
+                        retriever.getScaledFrameAtTime(500_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 640, 640)
+                    else retriever.getFrameAtTime(500_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { original ->
+                        val scale = minOf(1f, 640f / maxOf(original.width, original.height))
+                        val small = Bitmap.createScaledBitmap(original, (original.width * scale).toInt().coerceAtLeast(1),
+                            (original.height * scale).toInt().coerceAtLeast(1), true)
+                        if (small !== original) original.recycle()
+                        small
+                    }
+                } finally { retriever.release() }
+            }.getOrNull()
+        }
+    }
+    val ratio = when (options.aspect) {
+        "landscape" -> 16f / 9f
+        "square" -> 1f
+        "source" -> bitmap?.let { it.width.toFloat() / it.height }?.coerceIn(.45f, 2.5f) ?: 9f / 16f
+        else -> 9f / 16f
+    }
+    Text(stringResource(R.string.phoneAiClip_compositionPreviewApproximate), style = ConcatType.heading, color = ConcatColors.fg)
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Box(Modifier.height(200.dp).aspectRatio(ratio).clip(RoundedCornerShape(8.dp)).background(Color.Black)) {
+            bitmap?.let {
+                Image(it.asImageBitmap(), contentDescription = null, modifier = Modifier.fillMaxSize(),
+                    contentScale = if (options.reframe == "fit" && !options.zoom && !options.hookZoom) ContentScale.Fit else ContentScale.Crop)
+            }
+            if (bitmap == null) Text(stringResource(R.string.phoneAiClip_sampleLayout), color = Color.White, modifier = Modifier.align(Alignment.Center))
+            if (options.title) Text(title.ifBlank { "Opening title" }.take(48), fontSize = 13.sp,
+                color = Color.White, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
+                modifier = Modifier.align(Alignment.TopCenter).padding(8.dp).background(Color.Black.copy(alpha = .65f)).padding(4.dp))
+            if (options.watermark.isNotBlank()) Text(options.watermark.take(24), color = Color.White,
+                fontSize = 10.sp, modifier = Modifier.align(Alignment.TopEnd).padding(top = 36.dp, end = 5.dp)
+                    .background(Color.Black.copy(alpha = .65f)).padding(3.dp))
+            if (options.captions) {
+                val words = caption.ifBlank { "This is your caption" }.split(Regex("\\s+"))
+                val sample = when (options.captionLayout) { "oneWord" -> words.first(); "short" -> words.take(3).joinToString(" "); else -> words.take(7).joinToString(" ") }
+                val position = when (options.placement) {
+                    "top" -> Alignment.TopCenter; "middle" -> Alignment.Center; else -> Alignment.BottomCenter
+                }
+                Text(sample, color = if (options.keywordHighlight || options.style.contains("highlight")) ConcatColors.accent else Color.White,
+                    fontWeight = FontWeight.Bold, fontSize = 14.sp, textAlign = TextAlign.Center,
+                    modifier = Modifier.align(position).padding(top = 55.dp, bottom = 15.dp, start = 6.dp, end = 6.dp)
+                        .background(Color.Black.copy(alpha = .8f)).padding(5.dp))
+            }
+            if (options.autoEmoji || options.emoji.isNotBlank())
+                Text(options.emoji.ifBlank { "💡" }, modifier = Modifier.align(Alignment.Center).padding(bottom = 45.dp), fontSize = 20.sp)
+            if (options.progress) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(.65f).height(4.dp).background(ConcatColors.accent))
+        }
+    }
+    Text(if (bitmap != null) stringResource(R.string.phoneAiClip_sourceFrameWithEstimatedOverlays) else stringResource(R.string.phoneAiClip_sourcePreviewIsAvailableAfter), color = ConcatColors.fgMuted)
 }
 
 @Composable
@@ -110,11 +192,11 @@ internal fun MomentCorrectionDialog(moment: MomentCandidate, actual: MomentCandi
     val items = remember(lines, actual, draft) { captionEditItems(lines, actual.start, actual.end, draft) }
     var picked by remember { mutableStateOf<CaptionEditKey?>(null) }
     var text by remember { mutableStateOf("") }
-    AlertDialog(onDismissRequest = onClose, title = { Text("Edit moment") }, text = {
+    AlertDialog(onDismissRequest = onClose, title = { Text(stringResource(R.string.phoneAiClip_editMoment)) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(title, { title = it.take(100) }, label = { Text("Opening title") }, modifier = Modifier.fillMaxWidth())
-            TextButton(onClick = onPlay) { Text("Loop moment") }
-            Text("Tap a word or segment to correct it. Blank removes it. Original timestamps stay intact.", color = ConcatColors.fgMuted)
+            OutlinedTextField(title, { title = it.take(100) }, label = { Text(stringResource(R.string.phoneAiClip_openingTitle)) }, modifier = Modifier.fillMaxWidth())
+            TextButton(onClick = onPlay) { Text(stringResource(R.string.phoneAiClip_loopMoment)) }
+            Text(stringResource(R.string.phoneAiClip_tapAWordOrSegment), color = ConcatColors.fgMuted)
             androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max = 210.dp)) {
                 items(items.size) { i ->
                     val item = items[i]
@@ -123,18 +205,18 @@ internal fun MomentCorrectionDialog(moment: MomentCandidate, actual: MomentCandi
                             Text("%.2fs · %s".format(item.start, item.text.ifBlank { "[removed]" }),
                                 color = if (position >= item.start && position < item.end) ConcatColors.accent else ConcatColors.fg)
                         }
-                        if (item.key in corrections) TextButton(onClick = { corrections = corrections - item.key; picked = null }) { Text("Reset") }
+                        if (item.key in corrections) TextButton(onClick = { corrections = corrections - item.key; picked = null }) { Text(stringResource(R.string.phoneAiClip_reset)) }
                     }
                 }
             }
             if (picked != null) {
-                OutlinedTextField(text, { text = it.take(200) }, label = { Text("Correct text") }, modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(text, { text = it.take(200) }, label = { Text(stringResource(R.string.phoneAiClip_correctText)) }, modifier = Modifier.fillMaxWidth())
                 Row {
-                    TextButton(onClick = { picked?.let { corrections = corrections + (it to text) }; picked = null }) { Text("Apply") }
-                    TextButton(onClick = { picked?.let { corrections = corrections + (it to "") }; picked = null }) { Text("Remove word") }
+                    TextButton(onClick = { picked?.let { corrections = corrections + (it to text) }; picked = null }) { Text(stringResource(R.string.phoneAiClip_apply)) }
+                    TextButton(onClick = { picked?.let { corrections = corrections + (it to "") }; picked = null }) { Text(stringResource(R.string.phoneAiClip_removeWord)) }
                 }
             }
         }
-    }, confirmButton = { TextButton(onClick = { onSave(MomentDraft(title, picked?.let { corrections + (it to text) } ?: corrections)) }) { Text("Save") } },
-        dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } })
+    }, confirmButton = { TextButton(onClick = { onSave(MomentDraft(title, picked?.let { corrections + (it to text) } ?: corrections)) }) { Text(stringResource(R.string.phoneAiClip_save)) } },
+        dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.phoneAiClip_cancel)) } })
 }

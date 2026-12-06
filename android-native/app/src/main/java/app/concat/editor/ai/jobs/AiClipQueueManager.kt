@@ -5,6 +5,8 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import app.concat.editor.ConcatApplication
+import app.concat.editor.BuildConfig
+import app.concat.editor.ai.providers.AiQuotaPaused
 import app.concat.editor.ai.providers.AiPlan
 import app.concat.editor.ai.providers.AiTask
 import app.concat.editor.api.ClipKind
@@ -12,6 +14,7 @@ import app.concat.editor.api.Commands
 import app.concat.editor.api.ProjectView
 import app.concat.editor.export.ExportState
 import app.concat.editor.media.DirectMediaDownload
+import app.concat.editor.media.sourceVideoFormat
 import app.concat.editor.media.YoutubeMediaDownload
 import app.concat.editor.media.YoutubeMediaLink
 import app.concat.editor.models.supportsAutoClipLanguage
@@ -35,7 +38,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
     private val opened = runCatching { ClipJobQueue(File(app.filesDir, "ai-clip-queue.properties")) }
     private val repository = opened.getOrNull()
     val jobs = repository?.jobs ?: MutableStateFlow(emptyList<ClipQueueJob>())
-    val message = MutableStateFlow<String?>(if (repository == null) "Saved AI Clip queue could not be read. Existing files are preserved." else null)
+    val message = MutableStateFlow<String?>(when { repository == null -> "Saved AI Clip queue could not be read. Existing files are preserved."; repository.recoveredFromBackup -> "Recovered the last valid queue snapshot. Check the most recent job changes."; else -> null })
     val running = MutableStateFlow(false)
     private var worker: Job? = null
     private var acquisition: Deferred<AutoClipSource>? = null
@@ -81,9 +84,97 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
             uri.path.orEmpty().substringAfterLast('/').take(100).ifBlank { "Linked video" }, authorized)
     }
 
-    fun submit(inputs: List<ClipJobInput>, config: ClipJobConfig) {
-        action { it.add(inputs.map { input -> ClipQueueJob(input, config) }) }
+    fun releaseUnusedInputs(inputs: List<ClipJobInput>) {
+        for (input in inputs.filter { it.kind == ClipInputKind.GALLERY }.distinctBy { it.value }) {
+            if (jobs.value.none { it.input.kind == ClipInputKind.GALLERY && it.input.value == input.value })
+                runCatching { app.contentResolver.releasePersistableUriPermission(Uri.parse(input.value), Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        }
+    }
+
+    fun submit(inputs: List<ClipJobInput>, config: ClipJobConfig, startImmediately: Boolean = true): Boolean {
+        return try {
+            requireNotNull(repository) { "The saved queue is unavailable." }.add(inputs.map { input -> ClipQueueJob(input, config) })
+            if (startImmediately) start()
+            true
+        } catch (e: Exception) {
+            message.value = safeError(e)
+            false
+        }
+    }
+
+    /** Explicit cleanup, only for managed staging files with no known job/review/project reference. */
+    suspend fun cleanUnusedStaging(draftAssets: List<String>): Long {
+        val lease = "cleanup-" + UUID.randomUUID()
+        check(!running.value && app.exports.state.value !is ExportState.Running && app.analysis.begin(lease) {}) {
+            "Finish active work before cleaning storage."
+        }
+        try {
+            val protected = mutableSetOf<String>()
+            fun retain(path: String) { if (path.isNotBlank()) protected += File(path).canonicalPath }
+            draftAssets.forEach(::retain)
+            jobs.value.forEach { job -> retain(job.localFile); job.config.render.assets.forEach(::retain) }
+            // All saved reviews, including ones whose queue record was removed.
+            withContext(Dispatchers.IO) {
+                File(app.filesDir, "auto-clip-reviews").listFiles().orEmpty().filter { it.extension == "properties" }.forEach { file ->
+                    val review = AutoClipReviewStore(file).load() // fail closed on corrupted review
+                    review.source?.path?.takeIf { File(it).isAbsolute }?.let(::retain)
+                    listOf(review.jobOptions, review.automatic?.options, review.batch?.options).filterNotNull()
+                        .flatMap { it.assets }.forEach(::retain)
+                }
+            }
+            val paths = (app.api.listProjects().map { it.path } + app.projectsDir.listFiles().orEmpty()
+                .filter { File(it, "concat.json").isFile }.map { it.absolutePath }).distinct()
+            for (path in paths) {
+                // All bin media are external references and must be retained.
+                val view = app.api.open(path)
+                try { view.media.forEach { m -> retain(File(m.path).let { if (it.isAbsolute) it else File(path, m.path) }.path) } }
+                finally { app.api.close(path, save = false) }
+            }
+            return withContext(Dispatchers.IO) {
+                val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+                var bytes = 0L
+                for (folder in listOf("ai-clip-assets", "ai-clip-sources")) {
+                    val root = File(app.filesDir, folder)
+                    root.walkBottomUp().filter { it != root }.forEach { file ->
+                        if (file.isFile && file.lastModified() < cutoff && file.canonicalPath.startsWith(root.canonicalPath + File.separator)
+                            && file.canonicalPath !in protected && !file.name.endsWith(".source.json")) {
+                            val size = file.length()
+                            if (file.delete()) bytes += size
+                        } else if (file.isDirectory && file.list()?.isEmpty() == true) file.delete()
+                    }
+                }
+                // These are downloads that never became a project source.
+                app.cacheDir.listFiles().orEmpty().filter { it.isDirectory && it.name.startsWith("youtube-") && it.lastModified() < cutoff }
+                    .forEach { file -> val size = file.walkTopDown().filter { it.isFile }.sumOf { it.length() }; if (file.deleteRecursively()) bytes += size }
+                bytes
+            }
+        } finally { app.analysis.finish(lease) }
+    }
+
+    /** Emulator-only entry: exercise the real persistent runner with a completed speech fixture. */
+    internal fun smokeEnqueueReview(project: String, source: File, options: BatchOptions): String {
+        check(BuildConfig.SMOKE)
+        val local = AiPlan().json().toString()
+        val job = ClipQueueJob(ClipJobInput(ClipInputKind.LINK, "https://example.invalid/smoke.mp4", "Smoke"),
+            ClipJobConfig("", "id", 30.0, 1, false, local, local, options.copy(export = true)),
+            project = project, localFile = source.absolutePath, phase = ClipJobPhase.RENDER)
+        requireNotNull(repository).add(listOf(job))
         start()
+        return job.id
+    }
+
+    /** Real local-ASR emulator gate. Input has already been copied by the test driver;
+     * everything after staging, including model installation, uses the ordinary queue. */
+    internal fun smokeEnqueueSource(source: File): String {
+        check(BuildConfig.SMOKE)
+        val local = AiPlan().json().toString()
+        val job = ClipQueueJob(ClipJobInput(ClipInputKind.LINK, "https://example.invalid/speech.mp4", "Indonesian speech fixture"),
+            ClipJobConfig("tiny-q5_1", "id", 15.0, 1, true, local, local,
+                defaultClipOptions().copy(export = true, resolution = 480, fps = 24)),
+            localFile = source.absolutePath)
+        requireNotNull(repository).add(listOf(job))
+        start()
+        return job.id
     }
 
     fun move(id: String, delta: Int) = action { it.move(id, delta) }
@@ -99,7 +190,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
         if (old.project.isBlank()) {
             File(app.filesDir, "ai-clip-sources/${old.id}").deleteRecursively()
         }
-        if (old.input.kind == ClipInputKind.GALLERY && repo.jobs.value.none { it.input == old.input }) {
+        if (old.input.kind == ClipInputKind.GALLERY && repo.jobs.value.none { it.input.kind == ClipInputKind.GALLERY && it.input.value == old.input.value }) {
             runCatching { app.contentResolver.releasePersistableUriPermission(Uri.parse(old.input.value), Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         }
     }
@@ -151,6 +242,9 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
                     } catch (e: CancellationException) {
                         terminal = requested ?: ClipJobStatus.PAUSED
                         error = if (requested == null) "Interrupted; resume when ready." else ""
+                    } catch (e: AiQuotaPaused) {
+                        terminal = requested ?: ClipJobStatus.PAUSED
+                        error = if (requested == null) safeError(e) else ""
                     } catch (e: Exception) {
                         terminal = requested ?: ClipJobStatus.FAILED
                         error = if (requested == null) safeError(e) else ""
@@ -243,6 +337,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
                 var keep = false
                 try {
                     val length = app.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                    check(directory.usableSpace > maxOf(16L * 1024 * 1024, length + 16L * 1024 * 1024)) { "Not enough storage for source video." }
                     val input = app.contentResolver.openInputStream(uri) ?: error("The selected video cannot be opened.")
                     input.use { stream -> target.outputStream().buffered().use { out ->
                         DirectMediaDownload.copyBounded(stream, out, length, DirectMediaDownload.MAX_BYTES) { copied, total ->
@@ -268,7 +363,10 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
             val matching = app.api.listProjects().filter { it.name == name && File(it.path).isDirectory }
             require(matching.size <= 1) { "Ambiguous recovered project. Inspect it before retrying." }
             path = if (matching.size == 1) matching.single().path.also { app.api.open(it) }
-                else app.api.createProject(app.projectsDir.absolutePath, name, 1080, 1920, 30)
+                else {
+                    val format = sourceVideoFormat(app.api.request(JSONObject().put("method", "media.probe").put("path", file.absolutePath)) as JSONObject)
+                    app.api.createProject(app.projectsDir.absolutePath, name, format.width, format.height, format.rateNum, format.rateDen)
+                }
             repo.update(job.id) { it.copy(project = path) }
         } else app.api.open(path)
         var view = app.api.get(path)
@@ -359,7 +457,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
             }
             active.flushReview()
             if (requested != null) return@supervisorScope requested!!
-            done.error?.takeIf { it.isNotBlank() }?.let { error(it) }
+            done.error?.takeIf { it.isNotBlank() }?.let { if (done.quotaPaused) throw AiQuotaPaused(it) else error(it) }
             check(done.candidates.isNotEmpty()) { "No moments were found." }
             if (cfg.automatic || job.phase == ClipJobPhase.RENDER) {
                 val expectedIds = if (job.phase == ClipJobPhase.RENDER)

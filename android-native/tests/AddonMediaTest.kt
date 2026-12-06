@@ -5,6 +5,14 @@ import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.runBlocking
 
 fun main() = runBlocking {
+    val exact = sourceVideoFormat(org.json.JSONObject().put("video", org.json.JSONObject()
+        .put("width", 1920).put("height", 1080).put("frameRateFraction", "60000/1001")))
+    check(exact == SourceVideoFormat(1920, 1080, 60000, 1001))
+    val odd = sourceVideoFormat(org.json.JSONObject().put("video", org.json.JSONObject()
+        .put("width", 721).put("height", 1281).put("frameRateFraction", "24/1")))
+    check(odd == SourceVideoFormat(722, 1282, 24, 1))
+    check(runCatching { sourceVideoFormat(org.json.JSONObject()) }.isFailure)
+    println("PASS native source format retains exact rational rate and displayed dimensions")
     check(DirectMediaDownload.validate("https://example.com/path.mp4?sig=123").host == "example.com")
     for (url in listOf("http://example.com/x.mp4", "file:///tmp/x.mp4", "https://key@example.com/x.mp4", "https://example.com/x.mp4#frag")) {
         check(runCatching { DirectMediaDownload.validate(url) }.isFailure)

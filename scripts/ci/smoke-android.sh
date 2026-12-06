@@ -4,7 +4,7 @@
 # the phone build ever runs what it packages.
 #
 #   smoke-android.sh [--out DIR] [--wait SECS] [--ready REGEX] [--no-install]
-#                    [--package NAME] [--export CLIP] APK
+#                    [--package NAME] [--export CLIP] [--speech CLIP] APK
 #
 # On whatever device adb talks to (ANDROID_SERIAL picks one of several):
 # waits for it to finish booting; checks the device can run one of the
@@ -69,10 +69,11 @@ ready=""
 install=1
 package=app.concat.editor
 export_clip=""
+speech_clip=""
 wait_given=""
 
 usage() {
-  echo "usage: $0 [--out DIR] [--wait SECS] [--ready REGEX] [--no-install] [--package NAME] [--export CLIP] APK" >&2
+  echo "usage: $0 [--out DIR] [--wait SECS] [--ready REGEX] [--no-install] [--package NAME] [--export CLIP] [--speech CLIP] APK" >&2
   exit 2
 }
 
@@ -84,6 +85,7 @@ while [ $# -gt 0 ]; do
     --no-install) install=0; shift ;;
     --package) package=${2:?}; shift 2 ;;
     --export) export_clip=${2:?}; shift 2 ;;
+    --speech) speech_clip=${2:?}; shift 2 ;;
     -h|--help) usage ;;
     --*) usage ;;
     *) break ;;
@@ -95,6 +97,10 @@ apk=$1
 if [ -n "$export_clip" ]; then
   [ -f "$export_clip" ] || { echo "smoke: no clip at $export_clip" >&2; exit 2; }
   [ -n "$wait_given" ] || wait_secs=300
+  if [ -n "$speech_clip" ]; then
+    [ -f "$speech_clip" ] || { echo "smoke: no speech fixture at $speech_clip" >&2; exit 2; }
+    [ -n "$wait_given" ] || wait_secs=720
+  fi
   # The app's own lines for the export's end, either way.
   ready=' concat +: ([A-Za-z0-9_:]+: )?smoke: export finished'
 fi
@@ -236,6 +242,11 @@ if [ -n "$export_clip" ]; then
     || fail "could not push $export_clip to $clip_dir"
   adb shell chmod 644 "$clip_dir/smoke-export.$ext" < /dev/null || true
   adb shell ls -l "$clip_dir/smoke-export.$ext" < /dev/null
+  adb shell "rm -f $clip_dir/smoke-asr.*" < /dev/null || true
+  if [ -n "$speech_clip" ]; then
+    limit 120 adb push "$speech_clip" "$clip_dir/smoke-asr.mp4" < /dev/null || fail "could not stage speech fixture"
+    adb shell chmod 644 "$clip_dir/smoke-asr.mp4" < /dev/null || true
+  fi
 fi
 
 say "start $activity"

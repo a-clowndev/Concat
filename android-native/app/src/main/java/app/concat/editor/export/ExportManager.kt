@@ -118,6 +118,7 @@ class ExportManager(private val context: Context, private val api: ConcatApi, pr
         val (w, h) = sized(width, height, choice.shortSide)
         lastChoice = choice
         val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        if (dir.usableSpace < 16L * 1024 * 1024) return Result.failure(IllegalStateException("Not enough storage to export."))
         val safe = title.replace(Regex("[^A-Za-z0-9 _-]"), "_").ifBlank { "Concat" }
         val output = File(dir, "$safe-${System.currentTimeMillis()}.mp4")
         return try {

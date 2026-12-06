@@ -46,4 +46,17 @@ fun main() {
     check(keys.first().offsetX > keys.last().offsetX)
     check(runCatching { planFancamTransformKeys(0.0, 601.0, 1920, 1080, 1080, 1920, 1.0, path::at) }.isFailure)
     println("PASS native transform key planning and invalid duration")
+    val left = FaceBox(.1,.3,.2,.2)
+    val right = FaceBox(.65,.25,.3,.3)
+    val sceneFrames = (0..10).map { i -> FaceFrame(i.toDouble(), when {
+        i < 3 -> listOf(left)
+        i == 3 -> listOf(left, right) // transient prominence must not switch
+        i == 4 -> emptyList()
+        else -> listOf(right)
+    }) }
+    val dominant = trackDominantFaces(sceneFrames)
+    check(dominant.at(4.0).x < .35)
+    check(dominant.at(10.0).x > .60)
+    check(runCatching { trackDominantFaces(listOf(FaceFrame(0.0, emptyList()))) }.isFailure)
+    println("PASS persistent dominant face switching and brief occlusion")
 }

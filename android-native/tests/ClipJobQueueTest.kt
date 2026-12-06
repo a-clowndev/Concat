@@ -35,7 +35,13 @@ fun main() {
         recovered.update(a.id) { it.copy(status = ClipJobStatus.CANCELLED) }
         recovered.remove(a.id)
         check(ClipJobQueue(file).jobs.value.single().id == b.id)
-        check(dir.listFiles()!!.size == 1)
-        println("AI Clip queue: 14 checks passed (ordering, single claim, durable restart, same configuration, export phase, safe removal)")
+        check(dir.resolve("queue.properties.bak").isFile)
+        file.writeText("corrupted")
+        val fallback = ClipJobQueue(file)
+        check(fallback.recoveredFromBackup)
+        check(fallback.get(b.id)?.status == ClipJobStatus.COMPLETE)
+        check(dir.listFiles()!!.any { it.name.startsWith("queue.properties.corrupt-") })
+        check(ClipJobQueue(file).get(b.id)?.config == config)
+        println("AI Clip queue: 18 checks passed (ordering, single claim, durable restart, same configuration, export phase, safe removal)")
     } finally { dir.deleteRecursively() }
 }

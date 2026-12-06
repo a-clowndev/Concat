@@ -20,5 +20,10 @@ fun main() {
     check(hookZoomAt(.5, 20.0, cues, false, true) > 1)
     check(hookZoomAt(18.0, 20.0, cues, false, true) == 1.0)
     check(hookZoomAt(20.0, 20.0, cues, true, false) == 1.08)
-    println("Clip decorations: 14 checks passed")
+    val domain = listOf(SpeechLine(3.0, 5.0, "Pabrik kopi menggunakan espresso"), SpeechLine(8.0, 10.0, "Espresso sangat menarik"))
+    check(suggestedStockQueries(domain).first() == "espresso")
+    val relevant = planBroll(listOf("random.mp4", "coffee.mp4"), 16.0, emptyList(), true, 0, domain,
+        mapOf("coffee.mp4" to "espresso kopi"))
+    check(relevant.first().at == 3.0 && relevant.first().asset == "coffee.mp4")
+    println("Clip decorations: 16 checks passed")
 }

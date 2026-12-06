@@ -11,7 +11,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import app.concat.editor.R
 import app.concat.editor.concat
 import app.concat.editor.media.DirectMediaDownload
 import app.concat.editor.media.PixabayStock
@@ -34,14 +36,14 @@ internal fun PixabayPickerDialog(onClose: () -> Unit, onPicked: (File) -> Unit, 
     var status by remember { mutableStateOf("") }
     fun open(url: String) { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } }
     AlertDialog(onDismissRequest = { if (!running) onClose() },
-        title = { Text("Pixabay B-roll") },
+        title = { Text(stringResource(R.string.phoneAiClip_pixabayBRoll)) },
         text = { Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Source: Pixabay. Choose a single stock clip after reviewing its source page and license. No automatic bulk downloads.", color = ConcatColors.fgMuted)
-            TextButton(onClick = { open("https://pixabay.com/service/license-summary/") }) { Text("Content license") }
-            OutlinedTextField(key, { key = it.take(200) }, label = { Text("Your Pixabay API key") },
+            Text(stringResource(R.string.phoneAiClip_sourcePixabayChooseASingle), color = ConcatColors.fgMuted)
+            TextButton(onClick = { open("https://pixabay.com/service/license-summary/") }) { Text(stringResource(R.string.phoneAiClip_contentLicense)) }
+            OutlinedTextField(key, { key = it.take(200) }, label = { Text(stringResource(R.string.phoneAiClip_yourPixabayApiKey)) },
                 visualTransformation = PasswordVisualTransformation(), singleLine = true, enabled = !running)
-            OutlinedTextField(query, { query = it.take(100) }, label = { Text("Search videos") }, singleLine = true, enabled = !running)
+            OutlinedTextField(query, { query = it.take(100) }, label = { Text(stringResource(R.string.phoneAiClip_searchVideos)) }, singleLine = true, enabled = !running)
             Button(enabled = key.isNotBlank() && query.isNotBlank() && !running, onClick = {
                 running = true; status = "Searching Pixabay…"
                 scope.launch {
@@ -52,7 +54,7 @@ internal fun PixabayPickerDialog(onClose: () -> Unit, onPicked: (File) -> Unit, 
                     catch (_: Exception) { status = "Search failed. Check your key, connection and quota." }
                     finally { running = false }
                 }
-            }) { Text("Search") }
+            }) { Text(stringResource(R.string.phoneAiClip_search)) }
             if (running) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (status.isNotBlank()) Text(status, color = ConcatColors.fgMuted)
             results.forEach { stock ->
@@ -60,7 +62,7 @@ internal fun PixabayPickerDialog(onClose: () -> Unit, onPicked: (File) -> Unit, 
                 Text("${stock.tags} · ${stock.duration}s")
                 Text("Pixabay · ${stock.author}", color = ConcatColors.fgMuted)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { open(stock.page) }, enabled = !running) { Text("Source") }
+                    TextButton(onClick = { open(stock.page) }, enabled = !running) { Text(stringResource(R.string.phoneAiClip_source)) }
                     TextButton(onClick = {
                         running = true; status = "Downloading selected video…"
                         scope.launch {
@@ -68,15 +70,15 @@ internal fun PixabayPickerDialog(onClose: () -> Unit, onPicked: (File) -> Unit, 
                                 val file = DirectMediaDownload.download(stock.download, app.mediaDir) { _, _ -> }
                                 File(file.parentFile, file.name + ".source.json").writeText(JSONObject()
                                     .put("source", "Pixabay").put("id", stock.id).put("author", stock.author)
-                                    .put("page", stock.page).put("license", "https://pixabay.com/service/license-summary/").toString())
+                                    .put("page", stock.page).put("tags", stock.tags).put("license", "https://pixabay.com/service/license-summary/").toString())
                                 onPicked(file)
                             } catch (e: CancellationException) { throw e }
                             catch (_: Exception) { status = "Could not download selected stock video." }
                             finally { running = false }
                         }
-                    }, enabled = !running) { Text("Use video") }
+                    }, enabled = !running) { Text(stringResource(R.string.phoneAiClip_useVideo)) }
                 }
             }
         } },
-        confirmButton = { TextButton(onClick = onClose, enabled = !running) { Text("Close") } })
+        confirmButton = { TextButton(onClick = onClose, enabled = !running) { Text(stringResource(R.string.phoneAiClip_close)) } })
 }
