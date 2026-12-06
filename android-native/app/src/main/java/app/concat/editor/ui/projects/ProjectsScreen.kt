@@ -39,6 +39,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -256,11 +257,15 @@ class ProjectsViewModel(application: Application) : AndroidViewModel(application
 fun ProjectsScreen(
     onOpen: (path: String, tool: String?) -> Unit,
     onSettings: () -> Unit = {},
+    onQueue: () -> Unit = {},
     model: ProjectsViewModel = viewModel(),
     sharedLink: String? = null,
     onShareDismissed: () -> Unit = {},
 ) {
     val ui by model.ui.collectAsStateWithLifecycle()
+    val queue = androidx.compose.ui.platform.LocalContext.current.applicationContext.concat.clipQueue
+    val queuedJobs by queue.jobs.collectAsStateWithLifecycle()
+    var queueWarning by remember { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     var searching by rememberSaveable { mutableStateOf(false) }
     var creating by remember { mutableStateOf<String?>(null) }
@@ -305,6 +310,11 @@ fun ProjectsScreen(
             }
         }
         item(span = { GridItemSpan(maxLineSpan) }) {
+            OutlinedButton(onClick = onQueue, modifier = Modifier.fillMaxWidth()) {
+                Text("AI Clip queue · " + queuedJobs.count { it.status == app.concat.editor.ai.jobs.ClipJobStatus.WAITING || it.status == app.concat.editor.ai.jobs.ClipJobStatus.RUNNING } + " active / waiting")
+            }
+        }
+        item(span = { GridItemSpan(maxLineSpan) }) {
             Row(Modifier.padding(top = Spacing.sm), verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.phoneProjects_projects), style = ConcatType.title, color = ConcatColors.fg)
                 if (ui.projects.isNotEmpty()) {
@@ -333,15 +343,16 @@ fun ProjectsScreen(
         items(shown, key = { it.info.path }) { card ->
             ProjectTile(
                 card,
-                onOpen = { onOpen(card.info.path, null) },
-                onRename = { renaming = card.info },
-                onDuplicate = { model.duplicate(card.info) },
-                onSaveTemplate = { model.saveTemplate(card.info) },
-                onDelete = { deleting = card.info },
+                onOpen = { if (queue.isLocked(card.info.path)) queueWarning = true else onOpen(card.info.path, null) },
+                onRename = { if (queue.isLocked(card.info.path)) queueWarning = true else renaming = card.info },
+                onDuplicate = { if (queue.isLocked(card.info.path)) queueWarning = true else model.duplicate(card.info) },
+                onSaveTemplate = { if (queue.isLocked(card.info.path)) queueWarning = true else model.saveTemplate(card.info) },
+                onDelete = { if (queue.isLocked(card.info.path)) queueWarning = true else deleting = card.info },
             )
         }
     }
 
+    if (queueWarning) AlertDialog(onDismissRequest = { queueWarning = false }, text = { Text("This project is owned by the AI Clip queue. Pause its job first.") }, confirmButton = { TextButton(onClick = { queueWarning = false; onQueue() }) { Text("Open queue") } })
     creating?.let { tool ->
         NewProjectDialog(
             onDismiss = { creating = null; if (tool == "url") onShareDismissed() },

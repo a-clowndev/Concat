@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package app.concat.editor.ai.jobs
+
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import app.concat.editor.ConcatApplication
+import app.concat.editor.ai.providers.AiPlan
+import app.concat.editor.ai.providers.AiTask
+import app.concat.editor.api.ClipKind
+import app.concat.editor.api.Commands
+import app.concat.editor.api.ProjectView
+import app.concat.editor.export.ExportState
+import app.concat.editor.media.DirectMediaDownload
+import app.concat.editor.media.YoutubeMediaDownload
+import app.concat.editor.media.YoutubeMediaLink
+import app.concat.editor.models.supportsAutoClipLanguage
+import app.concat.editor.ui.editor.*
+import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * A process-owned serial scheduler. The worker creates/open native projects, invokes
+ * the same Auto Clip controller as the editor, and holds one foreground lease for
+ * the entire queue. No Activity, editor view model or preview is needed to render.
+ * A killed process recovers RUNNING as PAUSED; user explicitly resumes.
+ */
+internal class AiClipQueueManager(private val app: ConcatApplication) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val opened = runCatching { ClipJobQueue(File(app.filesDir, "ai-clip-queue.properties")) }
+    private val repository = opened.getOrNull()
+    val jobs = repository?.jobs ?: MutableStateFlow(emptyList<ClipQueueJob>())
+    val message = MutableStateFlow<String?>(if (repository == null) "Saved AI Clip queue could not be read. Existing files are preserved." else null)
+    val running = MutableStateFlow(false)
+    private var worker: Job? = null
+    private var acquisition: Deferred<AutoClipSource>? = null
+    private var controller: AutoClipViewModel? = null
+    private var currentId: String? = null
+    private var requested: ClipJobStatus? = null
+    private var stopAfterCurrent = false
+    private var owner = ""
+
+    fun isLocked(path: String): Boolean = jobs.value.any {
+        it.project == path && it.status in setOf(ClipJobStatus.RUNNING, ClipJobStatus.WAITING)
+    }
+
+    fun dismissMessage() { message.value = null }
+
+    private fun action(block: (ClipJobQueue) -> Unit) {
+        try { block(requireNotNull(repository) { "The saved queue is unavailable." }) }
+        catch (e: Exception) { message.value = e.message?.take(400) ?: "Queue operation failed." }
+    }
+
+    /** SAF's persistent grant lets a job continue after the user leaves the screen/restarts. */
+    fun galleryInputs(uris: List<Uri>): List<ClipJobInput> = uris.distinct().take(20).map { uri ->
+        require(uri.scheme == "content") { "Use the Android document picker." }
+        app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val name = runCatching {
+            app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                if (it.moveToFirst()) it.getString(0) else null
+            }
+        }.getOrNull()?.take(160)?.ifBlank { null } ?: "Video"
+        ClipJobInput(ClipInputKind.GALLERY, uri.toString(), name)
+    }
+
+    fun linkInput(value: String, authorized: Boolean): ClipJobInput {
+        require(authorized) { "Confirm you have permission to download this video." }
+        val uri = DirectMediaDownload.validate(value)
+        if (YoutubeMediaLink.isYoutube(value)) {
+            require(authorized) { "Confirm you have permission to download this video." }
+            YoutubeMediaLink.canonical(value)
+        }
+        return ClipJobInput(ClipInputKind.LINK, uri.toString(), if (YoutubeMediaLink.isYoutube(value)) "YouTube video" else
+            uri.path.orEmpty().substringAfterLast('/').take(100).ifBlank { "Linked video" }, authorized)
+    }
+
+    fun submit(inputs: List<ClipJobInput>, config: ClipJobConfig) {
+        action { it.add(inputs.map { input -> ClipQueueJob(input, config) }) }
+        start()
+    }
+
+    fun move(id: String, delta: Int) = action { it.move(id, delta) }
+    fun retry(id: String) { action { it.requeue(id) }; start() }
+    fun exportSelected(id: String) { action { it.enqueueRender(id) }; start() }
+
+    // Explicit new config creates a separate job; never destroys a previous transcript or output.
+    fun retryWithCurrentProviders(id: String) {
+        action { repo ->
+            val job = requireNotNull(repo.get(id))
+            require(job.status !in setOf(ClipJobStatus.RUNNING, ClipJobStatus.WAITING))
+            val config = job.config.copy(transcriptPlan = app.aiSettings.plan(AiTask.TRANSCRIPT).json().toString(),
+                momentPlan = app.aiSettings.plan(AiTask.MOMENT).json().toString())
+            repo.add(listOf(ClipQueueJob(job.input, config)))
+        }
+        start()
+    }
+
+    fun remove(id: String) = action { repo ->
+        val old = requireNotNull(repo.get(id))
+        require(old.status != ClipJobStatus.RUNNING)
+        repo.remove(id)
+        // No source file deletion if a native project might refer to it. Published files
+        // and project folders are exclusively managed by Concat/Android's existing UI.
+        if (old.project.isBlank()) {
+            File(app.filesDir, "ai-clip-sources/${old.id}").deleteRecursively()
+        }
+    }
+
+    fun pause(id: String) = requestStop(id, ClipJobStatus.PAUSED)
+    fun cancel(id: String) = requestStop(id, ClipJobStatus.CANCELLED)
+
+    private fun requestStop(id: String, status: ClipJobStatus) {
+        if (currentId == id) {
+            requested = status
+            val active = controller
+            if (active != null && active.state.value.running) active.cancel()
+            else acquisition?.cancel()
+        } else action { repo ->
+            val item = requireNotNull(repo.get(id))
+            if (item.status == ClipJobStatus.WAITING)
+                repo.update(id) { it.copy(status = status, stage = status.name.lowercase().replaceFirstChar { c -> c.uppercase() }) }
+        }
+    }
+
+    fun pauseAll() {
+        stopAfterCurrent = true
+        currentId?.let { requestStop(it, ClipJobStatus.PAUSED) }
+    }
+
+    fun start() {
+        val repo = repository ?: return
+        if (running.value || worker?.isActive == true || repo.jobs.value.none { it.status == ClipJobStatus.WAITING }) return
+        if (app.exports.state.value is ExportState.Running) {
+            message.value = "Wait for the current export to finish, then start the queue."
+            return
+        }
+        owner = "queue-" + UUID.randomUUID()
+        if (!app.analysis.begin(owner, ::pauseAll)) {
+            message.value = "Another Auto Clip operation is running. Queue saved; start it when ready."
+            return
+        }
+        stopAfterCurrent = false
+        running.value = true
+        worker = scope.launch {
+            try {
+                while (!stopAfterCurrent) {
+                    val job = repo.claim() ?: break
+                    currentId = job.id; requested = null
+                    var terminal = ClipJobStatus.FAILED
+                    var error = ""
+                    try {
+                        terminal = runJob(repo, job)
+                    } catch (e: CancellationException) {
+                        terminal = requested ?: ClipJobStatus.PAUSED
+                        error = if (requested == null) "Interrupted; resume when ready." else ""
+                    } catch (e: Exception) {
+                        terminal = requested ?: ClipJobStatus.FAILED
+                        error = if (requested == null) safeError(e) else ""
+                    } finally {
+                        val final = requested ?: terminal
+                        repo.update(job.id) { it.copy(status = final,
+                            stage = when (final) {
+                                ClipJobStatus.REVIEW -> "Ready to review"
+                                ClipJobStatus.COMPLETE -> "Complete"
+                                ClipJobStatus.PAUSED -> "Paused · resume when ready"
+                                ClipJobStatus.CANCELLED -> "Cancelled · checkpoints kept"
+                                else -> "Failed"
+                            }, progress = if (final in setOf(ClipJobStatus.COMPLETE, ClipJobStatus.REVIEW)) 1f else it.progress,
+                            error = error.take(2000)) }
+                        currentId = null; requested = null
+                    }
+                }
+            } catch (e: Exception) {
+                message.value = "Queue stopped: ${safeError(e)}"
+            } finally {
+                running.value = false
+                app.analysis.finish(owner)
+                currentId = null; requested = null
+            }
+        }
+    }
+
+    private fun safeError(e: Exception): String {
+        // Never expose signed link queries or provider response bodies in job cards.
+        return (e.message ?: "AI Clip operation failed.").replace(Regex("https?://\\S+"), "[link]").take(500)
+    }
+
+    private fun progress(repo: ClipJobQueue, id: String, stage: String, fraction: Float) {
+        repo.progress(id, stage, fraction)
+        app.analysis.update(owner, stage, fraction)
+    }
+
+    private suspend fun ensureModel(repo: ClipJobQueue, job: ClipQueueJob, modelId: String) {
+        val plan = AiPlan.fromJson(job.config.transcriptPlan)
+        if (plan.remote && !plan.fallbackLocal) return
+        val info = app.api.models().transcribers.firstOrNull { it.id == modelId }
+            ?: error("Select a local multilingual speech model.")
+        require(info.supportsAutoClipLanguage(job.config.language.takeUnless { it == "auto" })) { "Incompatible local speech model." }
+        if (info.downloaded) return
+        val store = app.models
+        store.dismissError(); store.refresh()
+        store.state.first { it.info.transcribers.any { m -> m.id == info.id } || it.error != null }
+        store.state.value.error?.let { error(it) }
+        store.download(info)
+        store.state.first { state ->
+            val transfer = state.downloads[info.id]
+            if (transfer != null) progress(repo, job.id, "Downloading ${info.label} · ${(transfer.fraction * 100).toInt()}%", transfer.fraction)
+            state.info.transcribers.any { it.id == info.id && it.downloaded } || state.error != null
+        }
+        store.state.value.error?.let { error(it) }
+        check(app.api.models().transcribers.any { it.id == info.id && it.downloaded }) { "Speech model is not installed." }
+    }
+
+    private suspend fun sourceFile(repo: ClipJobQueue, job: ClipQueueJob): File {
+        val directory = File(app.filesDir, "ai-clip-sources/${job.id}")
+        val existing = job.localFile.takeIf { it.isNotBlank() }?.let(::File)
+        if (existing != null) {
+            check(existing.isFile && existing.length() > 0) { "The saved source file is missing." }
+            return existing
+        }
+        check(job.project.isBlank()) { "A saved project has no source checkpoint." }
+        // Only a job's unreferenced staging directory, never general media or projects.
+        withContext(Dispatchers.IO) {
+            if (directory.exists()) directory.deleteRecursively()
+            check(directory.mkdirs())
+        }
+        val file = when (job.input.kind) {
+            ClipInputKind.LINK -> {
+                if (YoutubeMediaLink.isYoutube(job.input.value)) {
+                    require(job.input.authorizedYoutube)
+                    YoutubeMediaDownload.download(app, job.input.value, directory) {
+                        progress(repo, job.id, "Downloading video", it)
+                    }
+                } else DirectMediaDownload.download(job.input.value, directory) { copied, total ->
+                    progress(repo, job.id, "Downloading video · ${copied / 1_000_000} MB",
+                        if (total > 0) (copied.toDouble()/total).toFloat() else 0f)
+                }
+            }
+            ClipInputKind.GALLERY -> withContext(Dispatchers.IO) {
+                val uri = Uri.parse(job.input.value)
+                require(uri.scheme == "content")
+                val ext = job.input.name.substringAfterLast('.', "mp4").lowercase()
+                    .takeIf { it in setOf("mp4", "mov", "mkv", "webm", "m4v", "avi", "3gp", "ts") } ?: "mp4"
+                val target = File(directory, "source.$ext")
+                var keep = false
+                try {
+                    val length = app.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
+                    val input = app.contentResolver.openInputStream(uri) ?: error("The selected video cannot be opened.")
+                    input.use { stream -> target.outputStream().buffered().use { out ->
+                        DirectMediaDownload.copyBounded(stream, out, length, DirectMediaDownload.MAX_BYTES) { copied, total ->
+                            progress(repo, job.id, "Copying video · ${copied / 1_000_000} MB",
+                                if (total > 0) (copied.toDouble()/total).toFloat() else 0f)
+                        }
+                    } }
+                    currentCoroutineContext().ensureActive()
+                    keep = true; target
+                } finally { if (!keep) target.delete() }
+            }
+        }
+        repo.update(job.id) { it.copy(localFile = file.absolutePath) }
+        return file
+    }
+
+    private suspend fun prepare(repo: ClipJobQueue, job: ClipQueueJob): AutoClipSource {
+        val file = sourceFile(repo, job)
+        var path = requireNotNull(repo.get(job.id)).project
+        val name = ("AI Clip " + job.input.name.substringBeforeLast('.').take(40) + " " + job.id.take(8))
+            .replace(Regex("[^A-Za-z0-9 _-]"), "_")
+        if (path.isBlank()) {
+            val matching = app.api.listProjects().filter { it.name == name && File(it.path).isDirectory }
+            require(matching.size <= 1) { "Ambiguous recovered project. Inspect it before retrying." }
+            path = if (matching.size == 1) matching.single().path.also { app.api.open(it) }
+                else app.api.createProject(app.projectsDir.absolutePath, name, 1080, 1920, 30)
+            repo.update(job.id) { it.copy(project = path) }
+        } else app.api.open(path)
+        var view = app.api.get(path)
+        val videos = view.clips.filter { it.kind == ClipKind.Video }
+        if (videos.isEmpty()) {
+            val imported = view.media.firstOrNull { it.path == file.absolutePath || File(it.path).name == file.name }
+                ?: run {
+                    view = app.api.import(path, file.absolutePath)
+                    view.media.firstOrNull { it.id == view.createdId } ?: error("No imported source media.")
+                }
+            val duration = requireNotNull(imported.duration) { "Not a video with a readable duration." }
+            require(duration <= 3600.0) { "Select a source no longer than one hour." }
+            val seconds = kotlin.math.floor(duration * view.fps) / view.fps
+            require(seconds > 0)
+            val track = view.tracks.first().id
+            view = app.api.apply(path, JSONObject().put("op", "addMomentRanges").put("mediaId", imported.id)
+                .put("trackId", track).put("start", 0.0).put("ranges", JSONArray().put(JSONArray().put(0.0).put(seconds))))
+            app.api.save(path)
+        }
+        val snapshot = AutoClipReviewStore.forProject(app.filesDir, path).load()
+        val candidate = snapshot.source ?: view.clips.firstOrNull { it.kind == ClipKind.Video }?.let { AutoClipSource.capture(view, it.id) }
+        requireNotNull(candidate) { "No normal-speed source clip." }
+        check(candidate.matches(view)) { "Saved source changed. Create a new job to analyze the changed video." }
+        return candidate
+    }
+
+    private suspend fun runJob(repo: ClipJobQueue, job: ClipQueueJob): ClipJobStatus = supervisorScope {
+        var path = job.project
+        var tracker: Job? = null
+        var vm: AutoClipViewModel? = null
+        try {
+            acquisition = async { prepare(repo, job) }
+            val source = checkNotNull(acquisition).await()
+            acquisition = null
+            path = requireNotNull(repo.get(job.id)).project
+            if (requested != null) return@supervisorScope requested!!
+            val active = AutoClipViewModel(app, path, owner)
+            vm = active
+            controller = active
+            val loaded = active.state.first { !it.running }
+            if (requested != null) return@supervisorScope requested!!
+            if (loaded.source != null) check(loaded.source == source)
+            val cfg = job.config
+            val plans = AiPlan.fromJson(cfg.transcriptPlan) to AiPlan.fromJson(cfg.momentPlan)
+            val language = cfg.language.takeUnless { it == "auto" }
+            val chosenModel = loaded.speechModel.ifBlank {
+                if (cfg.longVideoBase && source.length > 600 && cfg.localModel in setOf("small", "small-q5_1")) "base-q5_1" else cfg.localModel
+            }
+            if (job.phase == ClipJobPhase.ANALYSIS && loaded.lines.isEmpty()) {
+                val modelWait = async { ensureModel(repo, job, chosenModel) }
+                while (!modelWait.isCompleted && requested == null) delay(100)
+                if (requested != null) { modelWait.cancelAndJoin(); return@supervisorScope requested!! }
+                modelWait.await()
+            }
+            tracker = launch {
+                active.state.collect { st -> if (st.running) progress(repo, job.id, st.stage, st.progress) }
+            }
+            when {
+                loaded.batch != null -> active.resumeBatch(null)
+                job.phase == ClipJobPhase.RENDER -> {
+                    require(loaded.source != null && loaded.candidates.isNotEmpty()) { "No saved review for export." }
+                    val chosen = loaded.candidates.filter { it.id in (loaded.selected ?: loaded.candidates.map { m -> m.id }.toSet()) }
+                    require(chosen.isNotEmpty()) { "Choose at least one moment in the native review." }
+                    val opts = (loaded.jobOptions ?: cfg.render).copy(export = true)
+                    active.separateOutputs(null, chosen, true, opts.captions, opts.style, opts.placement,
+                        opts.title, opts.watermark, opts.zoom, optionsOverride = opts)
+                }
+                loaded.automatic != null -> active.resumeAutomatic(null)
+                loaded.source == null -> {
+                    if (cfg.automatic) active.startAutomatic(null, source, chosenModel.ifBlank { null }, language,
+                        AutomaticPipeline(cfg.target, cfg.count, cfg.render.copy(export = true)), plans.first, plans.second)
+                    else active.startQueuedReview(source, chosenModel.ifBlank { null }, language, cfg.target, cfg.count,
+                        plans.first, plans.second, cfg.render)
+                }
+                loaded.candidates.isEmpty() -> active.resumeQueuedReview()
+            }
+            val done = active.state.first { !it.running }
+            active.flushReview()
+            if (requested != null) return@supervisorScope requested!!
+            done.error?.takeIf { it.isNotBlank() }?.let { error(it) }
+            check(done.candidates.isNotEmpty()) { "No moments were found." }
+            if (cfg.automatic || job.phase == ClipJobPhase.RENDER) {
+                check(done.batch == null && done.automatic == null && done.outputs.any { it.published.isNotBlank() }) {
+                    "Export incomplete; resume the saved batch."
+                }
+                ClipJobStatus.COMPLETE
+            } else ClipJobStatus.REVIEW
+        } finally {
+            acquisition = null
+            withContext(NonCancellable) {
+            try {
+            tracker?.cancelAndJoin()
+            // Controller cancellation calls native cancel and waits for its terminal event.
+            vm?.let { active ->
+                if (active.state.value.running) { active.cancel(); active.state.first { !it.running } }
+                try { if (active.state.value.source != null) active.flushReview() } finally { active.releaseQueueController() }
+            }
+            } finally {
+            controller = null
+            val closing = repo.get(job.id)?.project?.ifBlank { path }.orEmpty()
+            if (closing.isNotBlank()) runCatching { app.api.close(closing, save = false) }
+            }
+            }
+        }
+    }
+
+    suspend fun review(job: ClipQueueJob): AutoClipState? = withContext(Dispatchers.IO) {
+        job.project.takeIf { it.isNotBlank() }?.let { runCatching { AutoClipReviewStore.forProject(app.filesDir, it).load() }.getOrNull() }
+    }
+}

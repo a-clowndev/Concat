@@ -32,6 +32,8 @@ class ConcatApplication : Application() {
 
     val api: ConcatApi by lazy { ConcatApi(engine.getOrThrow()) }
     val analysis by lazy { app.concat.editor.ai.jobs.AnalysisForeground(this) }
+    internal val transcriptCache by lazy { app.concat.editor.ui.editor.LocalTranscriptCache(java.io.File(filesDir, "local-transcript-cache")) }
+    internal val clipQueue by lazy { app.concat.editor.ai.jobs.AiClipQueueManager(this) }
     val aiSettings: AiSettings by lazy { AiSettings(this) }
     val exports: ExportManager by lazy { ExportManager(this, api, scope) }
     val models: ModelStore by lazy { ModelStore(this, api, scope) }

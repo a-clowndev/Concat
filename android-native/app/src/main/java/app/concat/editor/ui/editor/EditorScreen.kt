@@ -56,6 +56,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -104,6 +105,7 @@ import app.concat.editor.ui.theme.Motion
 import app.concat.editor.ui.theme.Radii
 import app.concat.editor.ui.theme.Spacing
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Which row of tools shows when nothing is selected. */
 private enum class Menu { Root, Audio, Text }
@@ -137,7 +139,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
         factory = viewModelFactory { initializer { CaptionsViewModel(application, path) } },
     )
     val autoClip: AutoClipViewModel = viewModel(
-        key = "$path#auto-clip",
+        key = "$path#$session#auto-clip",
         factory = viewModelFactory { initializer { AutoClipViewModel(application, path) } },
     )
     val speech: SpeechViewModel = viewModel(
@@ -154,6 +156,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     )
     val ui by model.ui.collectAsStateWithLifecycle()
     val autoClipState by autoClip.state.collectAsStateWithLifecycle()
+    val queueRunning by application.concat.clipQueue.running.collectAsStateWithLifecycle()
     val haptics = LocalHapticFeedback.current
     var menu by remember { mutableStateOf(Menu.Root) }
     var panel by remember {
@@ -200,10 +203,14 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     fun autoClipApplying() = autoClip.state.value.let {
         it.running && it.stage in setOf("Adding moments", "Adding captions", "Recovering last append")
     }
+    val closeScope = rememberCoroutineScope()
     fun closeEditor() {
         val analysis = autoClip.state.value
         if (analysis.running && analysis.stage != "Loading review") panel = Panel.AutoClip
-        else model.close(onClosed)
+        else closeScope.launch {
+            if (analysis.source != null) autoClip.flushReview()
+            model.close(onClosed)
+        }
     }
     BackHandler {
         when {
@@ -286,7 +293,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
             TopBar(
                 name = view?.name ?: "",
                 resolution = view?.let { resolutionLabel(it) } ?: "",
-                canExport = view != null && view.clips.isNotEmpty() && !autoClipState.running && !ui.busy,
+                canExport = view != null && view.clips.isNotEmpty() && !autoClipState.running && !ui.busy && !queueRunning,
                 onClose = { if (!autoClipApplying()) closeEditor() },
                 onRename = { renaming = true },
                 onExport = { exporting = true },

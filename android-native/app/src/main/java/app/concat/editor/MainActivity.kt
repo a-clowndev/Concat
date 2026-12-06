@@ -23,6 +23,7 @@ import app.concat.editor.engine.Wakefulness
 import app.concat.editor.ui.EngineFailedScreen
 import app.concat.editor.ui.editor.EditorScreen
 import app.concat.editor.ui.projects.ProjectsScreen
+import app.concat.editor.ui.projects.AiClipQueueScreen
 import app.concat.editor.ui.settings.SettingsScreen
 import app.concat.editor.ui.settings.AppLanguage
 import app.concat.editor.ui.theme.ConcatTheme
@@ -83,9 +84,14 @@ class MainActivity : ComponentActivity() {
                 // A new editor each time a project opens, even the same one again.
                 var session by rememberSaveable { mutableIntStateOf(0) }
                 var settings by rememberSaveable { mutableStateOf(false) }
+                var queue by rememberSaveable { mutableStateOf(false) }
                 val path = open
                 if (path == null && settings) {
                     SettingsScreen(onBack = { settings = false })
+                } else if (path == null && queue) {
+                    AiClipQueueScreen(onBack = { queue = false }, onOpen = { project, startTool ->
+                        if (!concat.clipQueue.isLocked(project)) { session += 1; tool = startTool; open = project }
+                    }, incomingLink = incomingLink, onLinkConsumed = { incomingLink = null })
                 } else if (path == null) {
                     ProjectsScreen(
                         onOpen = { project, startTool ->
@@ -94,6 +100,7 @@ class MainActivity : ComponentActivity() {
                             open = project
                         },
                         onSettings = { settings = true },
+                        onQueue = { queue = true },
                         sharedLink = incomingLink,
                         onShareDismissed = { incomingLink = null },
                     )

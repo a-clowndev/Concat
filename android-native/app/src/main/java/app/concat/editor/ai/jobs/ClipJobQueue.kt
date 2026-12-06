@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package app.concat.editor.ai.jobs
+
+import app.concat.editor.ui.editor.BatchOptions
+import app.concat.editor.ui.editor.readBatchOptions
+import app.concat.editor.ui.editor.write
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Properties
+import java.util.UUID
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+internal enum class ClipJobStatus { WAITING, RUNNING, PAUSED, CANCELLED, FAILED, REVIEW, COMPLETE }
+internal enum class ClipJobPhase { ANALYSIS, RENDER }
+internal enum class ClipInputKind { GALLERY, LINK }
+
+internal data class ClipJobInput(val kind: ClipInputKind, val value: String, val name: String,
+    val authorizedYoutube: Boolean = false) {
+    init { require(value.isNotBlank() && value.length <= 8192 && name.isNotBlank() && name.length <= 160) }
+}
+
+/** A per-job snapshot. Provider JSON contains route metadata, never credential secrets. */
+internal data class ClipJobConfig(
+    val localModel: String, val language: String, val target: Double, val count: Int,
+    val automatic: Boolean, val transcriptPlan: String, val momentPlan: String,
+    val render: BatchOptions, val longVideoBase: Boolean = false,
+) {
+    init {
+        require(target.isFinite() && target in 10.0..90.0 && count in 1..6)
+        require(!automatic || count in setOf(1, 3, 6))
+        require(localModel.length <= 80 && language.length in 1..20)
+        require(transcriptPlan.length <= 256000 && momentPlan.length <= 256000)
+    }
+}
+
+internal data class ClipQueueJob(
+    val input: ClipJobInput, val config: ClipJobConfig,
+    val id: String = UUID.randomUUID().toString(),
+    val created: Long = System.currentTimeMillis(),
+    val status: ClipJobStatus = ClipJobStatus.WAITING,
+    val phase: ClipJobPhase = ClipJobPhase.ANALYSIS,
+    val project: String = "", val localFile: String = "",
+    val stage: String = "Waiting", val progress: Float = 0f, val error: String = "",
+) {
+    init {
+        require(id.matches(Regex("[a-f0-9-]{36}")) && progress.isFinite() && progress in 0f..1f)
+        require(project.length <= 4096 && localFile.length <= 4096 && error.length <= 2000 && stage.length <= 240)
+    }
+}
+
+/** Durable ordered records, single active claim, and explicit recovery after process death. */
+internal class ClipJobQueue(private val file: File) {
+    private val mutable = MutableStateFlow(load().map {
+        if (it.status == ClipJobStatus.RUNNING) it.copy(status = ClipJobStatus.PAUSED, stage = "Interrupted · resume when ready",
+            error = "Android stopped the worker. Completed checkpoints are preserved.") else it
+    })
+    val jobs = mutable.asStateFlow()
+
+    init { if (file.isFile) save(mutable.value) }
+
+    @Synchronized fun add(newJobs: List<ClipQueueJob>) {
+        require(newJobs.isNotEmpty() && newJobs.all { it.status == ClipJobStatus.WAITING })
+        set(mutable.value + newJobs)
+    }
+
+    @Synchronized fun get(id: String): ClipQueueJob? = mutable.value.firstOrNull { it.id == id }
+
+    @Synchronized fun claim(): ClipQueueJob? {
+        if (mutable.value.any { it.status == ClipJobStatus.RUNNING }) return null
+        val next = mutable.value.firstOrNull { it.status == ClipJobStatus.WAITING } ?: return null
+        return update(next.id) { it.copy(status = ClipJobStatus.RUNNING, stage = "Preparing", progress = 0f, error = "") }
+    }
+
+    @Synchronized fun update(id: String, change: (ClipQueueJob) -> ClipQueueJob): ClipQueueJob {
+        val before = get(id) ?: error("Job does not exist.")
+        val after = change(before)
+        require(after.id == before.id && after.input == before.input && after.config == before.config)
+        set(mutable.value.map { if (it.id == id) after else it })
+        return after
+    }
+
+    /** Progress is live; phase, paths and terminal states are persisted at every transition. */
+    @Synchronized fun progress(id: String, stage: String, value: Float) {
+        val before = get(id) ?: return
+        if (before.status != ClipJobStatus.RUNNING) return
+        mutable.value = mutable.value.map { if (it.id == id) it.copy(stage = stage.take(240), progress = value.coerceIn(0f, 1f)) else it }
+    }
+
+    @Synchronized fun requeue(id: String): ClipQueueJob = update(id) {
+        require(it.status in setOf(ClipJobStatus.PAUSED, ClipJobStatus.CANCELLED, ClipJobStatus.FAILED))
+        it.copy(status = ClipJobStatus.WAITING, stage = "Waiting", error = "")
+    }
+
+    @Synchronized fun enqueueRender(id: String): ClipQueueJob = update(id) {
+        require(it.status == ClipJobStatus.REVIEW || it.status == ClipJobStatus.COMPLETE)
+        require(it.project.isNotBlank())
+        it.copy(phase = ClipJobPhase.RENDER, status = ClipJobStatus.WAITING, stage = "Waiting for export", error = "", progress = 0f)
+    }
+
+    @Synchronized fun move(id: String, delta: Int) {
+        require(delta == -1 || delta == 1)
+        val list = mutable.value.toMutableList()
+        val index = list.indexOfFirst { it.id == id && it.status == ClipJobStatus.WAITING }
+        if (index < 0) return
+        val waiting = list.indices.filter { list[it].status == ClipJobStatus.WAITING }
+        val neighbor = waiting.getOrNull(waiting.indexOf(index) + delta) ?: return
+        val job = list[index]; list[index] = list[neighbor]; list[neighbor] = job
+        set(list)
+    }
+
+    @Synchronized fun remove(id: String) {
+        require(get(id)?.status != ClipJobStatus.RUNNING) { "Pause the active job first." }
+        set(mutable.value.filterNot { it.id == id })
+    }
+
+    private fun set(list: List<ClipQueueJob>) {
+        require(list.size <= 200 && list.map { it.id }.distinct().size == list.size)
+        require(list.count { it.status == ClipJobStatus.RUNNING } <= 1)
+        save(list)
+        mutable.value = list
+    }
+
+    private fun save(list: List<ClipQueueJob>) {
+        val p = Properties()
+        p.setProperty("version", "1"); p.setProperty("count", list.size.toString())
+        list.forEachIndexed { i, j ->
+            val key = "job.$i"
+            fun put(field: String, value: Any) { p.setProperty("$key.$field", value.toString()) }
+            put("id", j.id); put("created", j.created); put("status", j.status.name); put("phase", j.phase.name)
+            put("kind", j.input.kind.name); put("source", j.input.value); put("name", j.input.name); put("authorizedYoutube", j.input.authorizedYoutube)
+            put("localModel", j.config.localModel); put("language", j.config.language); put("target", j.config.target)
+            put("limit", j.config.count); put("automatic", j.config.automatic)
+            put("transcriptPlan", j.config.transcriptPlan); put("momentPlan", j.config.momentPlan); put("longVideoBase", j.config.longVideoBase)
+            j.config.render.write(p, "$key.render")
+            put("project", j.project); put("localFile", j.localFile); put("stage", j.stage); put("progress", j.progress); put("error", j.error)
+        }
+        val parent = requireNotNull(file.parentFile)
+        check(parent.isDirectory || parent.mkdirs())
+        val temp = File.createTempFile("queue-", ".tmp", parent)
+        try {
+            FileOutputStream(temp).use { p.store(it, null); it.fd.sync() }
+            require(temp.length() <= MAX_BYTES) { "Queue is too large." }
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally { temp.delete() }
+    }
+
+    private fun load(): List<ClipQueueJob> {
+        if (!file.exists()) return emptyList()
+        require(file.length() in 1..MAX_BYTES) { "Invalid queue file size." }
+        val p = Properties().apply { file.inputStream().use(::load) }
+        require(p.getProperty("version") == "1")
+        val count = p.getProperty("count").toInt().also { require(it in 0..200) }
+        return List(count) { i ->
+            val key = "job.$i"
+            fun v(field: String) = requireNotNull(p.getProperty("$key.$field"))
+            val input = ClipJobInput(ClipInputKind.valueOf(v("kind")), v("source"), v("name"), v("authorizedYoutube").toBooleanStrict())
+            val config = ClipJobConfig(v("localModel"), v("language"), v("target").toDouble(), v("limit").toInt(),
+                v("automatic").toBooleanStrict(), v("transcriptPlan"), v("momentPlan"), readBatchOptions(p, "$key.render"), p.getProperty("$key.longVideoBase", "false").toBooleanStrict())
+            ClipQueueJob(input, config, v("id"), v("created").toLong(), ClipJobStatus.valueOf(v("status")),
+                ClipJobPhase.valueOf(v("phase")), v("project"), v("localFile"), v("stage"), v("progress").toFloat(), v("error"))
+        }.also { require(it.map { job -> job.id }.distinct().size == it.size && it.count { job -> job.status == ClipJobStatus.RUNNING } <= 1) }
+    }
+
+    private companion object { const val MAX_BYTES = 32L * 1024 * 1024 }
+}

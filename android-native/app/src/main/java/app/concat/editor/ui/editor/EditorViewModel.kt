@@ -210,7 +210,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     }
 
     /** Play a review window in the existing native preview, then stop at its last frame. */
-    internal fun playMomentPreview(start: Double, lastFrame: Double) {
+    internal fun playMomentPreview(start: Double, lastFrame: Double, loop: Boolean = false) {
         val shown = preview ?: return
         val view = _ui.value.view ?: return
         if (!start.isFinite() || !lastFrame.isFinite() || start < 0 || lastFrame < start ||
@@ -231,11 +231,15 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
                 }
                 _ui.update { it.copy(position = start, playing = true) }
                 val stopAt = (lastFrame + 1.0 / view.fps).coerceAtMost(view.duration)
-                val deadline = SystemClock.uptimeMillis() + ((stopAt - start) * 1000).toLong() + 15_000
+                var deadline = SystemClock.uptimeMillis() + ((stopAt - start) * 1000).toLong() + 15_000
                 while (true) {
                     delay(33)
                     val (at, playing) = withContext(Dispatchers.IO) { shown.position() to shown.isPlaying() }
-                    if (!playing || at >= stopAt) break
+                    if (!playing || at >= stopAt) {
+                        if (!loop) break
+                        withContext(Dispatchers.IO) { transport.withLock { shown.pause(); shown.seek(start); shown.play() } }
+                        deadline = SystemClock.uptimeMillis() + ((stopAt - start) * 1000).toLong() + 15_000
+                    }
                     check(SystemClock.uptimeMillis() < deadline) { "Preview did not advance." }
                 }
                 withContext(Dispatchers.IO) {

@@ -134,7 +134,7 @@ jobs:
         run: |
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          kotlinc android-native/app/src/main/java/app/concat/editor/ui/editor/{MomentFinder,AutoClipRanges,AutoClipReview}.kt android-native/tests/{MomentFinderTest,AutoClipRangesTest,AutoClipReviewTest}.kt -include-runtime -d "$tmp/tests.jar"
+          kotlinc android-native/app/src/main/java/app/concat/editor/ui/editor/{MomentFinder,AutoClipRanges,AutoClipReview,AutoClipDraft}.kt android-native/tests/{MomentFinderTest,AutoClipRangesTest,AutoClipReviewTest}.kt -include-runtime -d "$tmp/tests.jar"
           java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.MomentFinderTestKt
           java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.AutoClipRangesTestKt
           java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.AutoClipReviewTestKt
@@ -153,6 +153,10 @@ jobs:
           java -cp "$tmp/media-tests.jar:$cp" app.concat.editor.media.AddonMediaTestKt
           kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/api/Model.kt android-native/app/src/main/java/app/concat/editor/models/SpeechModelSelection.kt android-native/tests/SpeechModelSelectionTest.kt -include-runtime -d "$tmp/speech-tests.jar"
           java -cp "$tmp/speech-tests.jar:$cp" app.concat.editor.models.SpeechModelSelectionTestKt
+          kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/ui/editor/{MomentFinder,AutoClipRanges,AutoClipReview,AutoClipDraft,ClipDecorations,LocalTranscriptCache}.kt android-native/app/src/main/java/app/concat/editor/ai/jobs/ClipJobQueue.kt android-native/tests/{ClipJobQueueTest,ClipDecorationsTest,LocalTranscriptCacheTest}.kt -include-runtime -d "$tmp/queue-tests.jar"
+          java -cp "$tmp/queue-tests.jar:$cp" app.concat.editor.ai.jobs.ClipJobQueueTestKt
+          java -cp "$tmp/queue-tests.jar:$cp" app.concat.editor.ui.editor.ClipDecorationsTestKt
+          java -cp "$tmp/queue-tests.jar:$cp" app.concat.editor.ui.editor.LocalTranscriptCacheTestKt
       - name: Read the version
         id: version
         run: |

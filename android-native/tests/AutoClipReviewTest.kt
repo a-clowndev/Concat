@@ -58,11 +58,26 @@ fun main() {
         store.save(automatic)
         check(store.load() == automatic)
         check(runCatching { AutomaticPipeline(30.0, 2) }.isFailure)
+        val rich = options.copy(aspect = "portrait", reframe = "face", resolution = 1080, quality = "Higher",
+            autoEmoji = true, hookZoom = true, brollPaths = listOf("/a.mp4", "/b.jpg"), autoBroll = true, brollTransition = true)
+        val draft = MomentDraft("Edited title", mapOf(CaptionEditKey(0, 0) to "Dua", CaptionEditKey(0, 1) to ""))
+        val restored = enhanced.copy(trims = mapOf(first.id to MomentTrim(0.0, 25.0)),
+            transcriptPlanJson = "route snapshot", momentPlanJson = "rank snapshot", jobOptions = rich,
+            selected = setOf(second.id), drafts = mapOf(first.id to draft),
+            automatic = AutomaticPipeline(45.0, 3, rich))
+        store.save(restored)
+        check(store.load() == restored)
+        check(correctedLines(enhanced.lines, draft).single().words.single() == TimedSpeechWord(0.0, 0.9, "Dua"))
+        check(outputFingerprint(rich, first, draft) != outputFingerprint(rich, first, draft.copy(title = "Changed")))
+        check(outputFingerprint(rich, first, draft) != outputFingerprint(rich, first, draft.copy(corrections = emptyMap())))
+        check(captionEditItems(enhanced.lines, 0.0, 2.0, draft).map { it.text } == listOf("Dua", ""))
+        check(planMomentAppend(source, 30.0, 0.0, listOf(first), mapOf(first.id to MomentTrim(0.0, 25.0))).single().duration == 25.0)
+        check(runCatching { planMomentAppend(source, 30.0, 0.0, listOf(first), mapOf(first.id to MomentTrim(0.0, 91.0))) }.isFailure)
         check(dir.listFiles()!!.map { it.name } == listOf("review.properties"))
         file.writeText("version=999")
         check(runCatching { store.load() }.isFailure)
         store.save(AutoClipState())
         check(store.load() == AutoClipState() && !file.exists())
     } finally { dir.deleteRecursively() }
-    println("Auto Clip review: 25 checks passed (trim, preview, identity, append recovery, undo/redo and disk)")
+    println("Auto Clip review: 32 checks passed (trim, preview, identity, append recovery, undo/redo and disk)")
 }

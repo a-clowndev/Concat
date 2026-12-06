@@ -30,10 +30,11 @@ internal val MomentCandidate.id get() = MomentId(start, end)
 internal data class MomentTrim(val start: Double, val end: Double) {
     init { require(start.isFinite() && end.isFinite() && start >= 0 && end >= start) }
     fun inside(id: MomentId) = start >= id.start && end <= id.end && end > start
+    fun inSource(length: Double) = start >= 0 && end <= length + 0.000001 && end > start
 }
-internal fun MomentCandidate.withTrim(trim: MomentTrim?): MomentCandidate {
+internal fun MomentCandidate.withTrim(trim: MomentTrim?, sourceLength: Double? = null): MomentCandidate {
     if (trim == null) return this
-    require(trim.inside(id)) { "Trim must stay inside the moment." }
+    require(if (sourceLength == null) trim.inside(id) else trim.inSource(sourceLength)) { "Trim must stay inside the source." }
     return copy(start = trim.start, end = trim.end)
 }
 
@@ -59,7 +60,7 @@ internal fun planMomentAppend(
     require(chosen.map { it.id }.distinct().size == chosen.size)
     val ordered = chosen.sortedBy { it.start }
     val ranges = momentSourceRanges(source.offset, source.length, source.total, fps,
-        ordered.map { it.withTrim(trims[it.id]) })
+        ordered.map { it.withTrim(trims[it.id], source.length) })
     var at = ceil(timelineEnd * fps - 1e-7) / fps
     return ordered.zip(ranges).map { (moment, range) ->
         PlannedMoment(moment.id, range.first, range.second, at).also { at += range.second }
@@ -72,7 +73,7 @@ internal fun momentPreviewRange(
 ): Pair<Double, Double> {
     require(clipStart.isFinite() && clipStart >= 0)
     val (from, length) = momentSourceRanges(source.offset, source.length, source.total, fps,
-        listOf(moment.withTrim(trim))).single()
+        listOf(moment.withTrim(trim, source.length))).single()
     val start = clipStart + from - source.offset
     return start to (start + length - 1.0 / fps).coerceAtLeast(start)
 }
@@ -101,15 +102,41 @@ internal data class MomentOutput(
     val id: MomentId, val sourceStart: Double, val duration: Double, val project: String,
     val published: String = "",
     val config: String = "",
+    val note: String = "",
 )
 
 internal data class BatchOptions(
     val export: Boolean, val captions: Boolean, val style: String, val placement: String,
     val title: Boolean, val watermark: String, val zoom: Boolean, val broll: String = "",
     val progress: Boolean = false, val emoji: String = "", val fade: Boolean = false,
+    val aspect: String = "source", val reframe: String = "fit", val resolution: Int = 0,
+    val fps: Int = 0, val quality: String = "", val keywordHighlight: Boolean = true,
+    val autoEmoji: Boolean = false, val hookZoom: Boolean = false,
+    val brollPaths: List<String> = emptyList(), val autoBroll: Boolean = false,
+    val brollTransition: Boolean = false, val captionLayout: String = "style",
 ) {
-    fun fingerprint(): String = java.security.MessageDigest.getInstance("SHA-256")
+    init {
+        require(aspect in setOf("source", "portrait", "landscape", "square"))
+        require(reframe in setOf("fit", "cover", "face"))
+        require(resolution in setOf(0, 480, 720, 1080, 1440, 2160) && fps in setOf(0, 24, 25, 30, 50, 60))
+        require(quality in setOf("", "Smaller", "Recommended", "Higher") && brollPaths.size <= 10)
+        require(captionLayout in setOf("style", "short", "twoLines", "oneWord"))
+    }
+    val assets: List<String> get() = (listOf(broll).filter { it.isNotBlank() } + brollPaths).distinct()
+
+    fun legacyFingerprint(): String = java.security.MessageDigest.getInstance("SHA-256")
         .digest(listOf(captions, style, placement, title, watermark, zoom, broll, progress, emoji, fade)
+            .joinToString("\u0000").toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it.toInt() and 255) }
+
+    fun legacyCompatible() = aspect == "source" && reframe == "fit" && resolution == 0 && fps == 0 &&
+        quality.isEmpty() && keywordHighlight && !autoEmoji && !hookZoom && brollPaths.isEmpty() &&
+        !autoBroll && !brollTransition && captionLayout == "style"
+
+    fun fingerprint(): String = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(listOf(captions, style, placement, title, watermark, zoom, broll, progress, emoji, fade,
+            aspect, reframe, resolution, fps, quality, keywordHighlight, autoEmoji, hookZoom,
+            brollPaths.joinToString("\u0001"), autoBroll, brollTransition, captionLayout)
             .joinToString("\u0000").toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 }
@@ -118,7 +145,7 @@ internal data class PendingBatch(val ids: List<MomentId>, val options: BatchOpti
     init { require(ids.size in 1..6 && ids.distinct().size == ids.size) }
 }
 
-internal data class AutomaticPipeline(val target: Double, val count: Int) {
+internal data class AutomaticPipeline(val target: Double, val count: Int, val options: BatchOptions? = null) {
     init { require(target in 10.0..90.0 && count in setOf(1, 3, 6)) }
 }
 
@@ -144,6 +171,11 @@ internal data class AutoClipState(
     val outputs: List<MomentOutput> = emptyList(),
     val batch: PendingBatch? = null,
     val automatic: AutomaticPipeline? = null,
+    val transcriptPlanJson: String = "",
+    val momentPlanJson: String = "",
+    val jobOptions: BatchOptions? = null,
+    val selected: Set<MomentId>? = null,
+    val drafts: Map<MomentId, MomentDraft> = emptyMap(),
 ) {
     fun added(moment: MomentCandidate, existing: Set<String>) = receipts[moment.id]?.let { it in existing } == true
 }
@@ -171,6 +203,21 @@ internal class AutoClipReviewStore(private val file: File) {
         put("target", state.target); put("limit", state.limit)
         put("transcriptProvider", state.transcriptProvider); put("momentProvider", state.momentProvider)
         put("speechModel", state.speechModel); put("language", state.language); put("resumeToken", state.resumeToken)
+        put("transcriptPlan", state.transcriptPlanJson); put("momentPlan", state.momentPlanJson)
+        state.jobOptions?.let { put("jobOptions.exists", true); it.write(p, "jobOptions") }
+        state.selected?.let { selected ->
+            put("selected.count", selected.size)
+            selected.forEachIndexed { i, key -> id("selected.$i", key) }
+        }
+        put("drafts", state.drafts.size)
+        state.drafts.entries.forEachIndexed { i, (key, draft) ->
+            id("draft.$i", key)
+            draft.title?.let { put("draft.$i.title", it) }
+            put("draft.$i.corrections", draft.corrections.size)
+            draft.corrections.entries.forEachIndexed { j, (word, text) ->
+                put("draft.$i.word.$j.line", word.line); put("draft.$i.word.$j.word", word.word); put("draft.$i.word.$j.text", text)
+            }
+        }
         put("lines", state.lines.size)
         state.lines.forEachIndexed { i, line ->
             put("line.$i.start", line.start); put("line.$i.end", line.end); put("line.$i.text", line.text)
@@ -198,20 +245,16 @@ internal class AutoClipReviewStore(private val file: File) {
         state.outputs.forEachIndexed { i, output ->
             val key = "output.$i"
             id(key, output.id); put("$key.source", output.sourceStart); put("$key.duration", output.duration)
-            put("$key.project", output.project); put("$key.published", output.published); put("$key.config", output.config)
+            put("$key.project", output.project); put("$key.published", output.published); put("$key.config", output.config); put("$key.note", output.note)
         }
         state.batch?.let { batch ->
             put("batch.ids", batch.ids.size)
             batch.ids.forEachIndexed { i, moment -> id("batch.id.$i", moment) }
-            val options = batch.options
-            put("batch.export", options.export); put("batch.captions", options.captions)
-            put("batch.style", options.style); put("batch.placement", options.placement)
-            put("batch.title", options.title); put("batch.watermark", options.watermark)
-            put("batch.zoom", options.zoom); put("batch.broll", options.broll)
-            put("batch.progress", options.progress); put("batch.emoji", options.emoji); put("batch.fade", options.fade)
+            batch.options.write(p, "batch")
         }
         state.automatic?.let { automatic ->
             put("automatic.target", automatic.target); put("automatic.count", automatic.count)
+            automatic.options?.let { put("automatic.options.exists", true); it.write(p, "automatic.options") }
         }
         put("pending", state.pending.size)
         state.pending.forEachIndexed { i, m ->
@@ -262,7 +305,7 @@ internal class AutoClipReviewStore(private val file: File) {
         val trims = List(n("trims", 6)) { i ->
             val key = id("trim.$i")
             val trim = MomentTrim(d("trim.$i.from"), d("trim.$i.to"))
-            require(key in candidates.map { it.id } && trim.inside(key))
+            require(key in candidates.map { it.id } && trim.inSource(source.length))
             key to trim
         }.toMap()
         val receipts = List(n("receipts", 10_000)) { i ->
@@ -275,29 +318,54 @@ internal class AutoClipReviewStore(private val file: File) {
         val outputs = List(p.getProperty("outputs", "0").toInt().also { require(it in 0..10000) }) { i ->
             val key = "output.$i"
             MomentOutput(id(key), d("$key.source"), d("$key.duration"), s("$key.project"), s("$key.published"),
-                p.getProperty("$key.config", "")).also {
+                p.getProperty("$key.config", ""), p.getProperty("$key.note", "")).also {
                 require(it.duration > 0 && it.sourceStart >= source.offset && it.sourceStart + it.duration <= source.offset + source.length + 0.001)
             }
         }
         val batchCount = p.getProperty("batch.ids", "0").toInt().also { require(it in 0..6) }
         val batch = if (batchCount == 0) null else PendingBatch(List(batchCount) { id("batch.id.$it") },
-            BatchOptions(s("batch.export").toBoolean(), s("batch.captions").toBoolean(), s("batch.style"),
-                s("batch.placement"), s("batch.title").toBoolean(), s("batch.watermark"), s("batch.zoom").toBoolean(),
-                s("batch.broll"), p.getProperty("batch.progress", "false").toBoolean(),
-                p.getProperty("batch.emoji", ""), p.getProperty("batch.fade", "false").toBoolean())).also {
+            readBatchOptions(p, "batch")).also {
             require(it.ids.all { candidate -> candidates.any { m -> m.id == candidate } })
         }
         val automatic = p.getProperty("automatic.target")?.let {
-            AutomaticPipeline(d("automatic.target"), n("automatic.count", 6))
+            AutomaticPipeline(d("automatic.target"), n("automatic.count", 6),
+                if (p.getProperty("automatic.options.exists") == "true") readBatchOptions(p, "automatic.options") else null)
         }
+        val selected = p.getProperty("selected.count")?.let {
+            List(n("selected.count", 6)) { i -> id("selected.$i") }.toSet().also { ids ->
+                require(ids.all { key -> candidates.any { it.id == key } })
+            }
+        }
+        val drafts = List(p.getProperty("drafts", "0").toInt().also { require(it in 0..6) }) { i ->
+            val key = id("draft.$i")
+            require(candidates.any { it.id == key })
+            val corrections = List(n("draft.$i.corrections", 20000)) { j ->
+                val word = CaptionEditKey(n("draft.$i.word.$j.line", 100000), s("draft.$i.word.$j.word").toInt())
+                require(word.line in lines.indices && (if (word.word == -1) lines[word.line].words.isEmpty() else word.word in lines[word.line].words.indices))
+                word to s("draft.$i.word.$j.text")
+            }.toMap()
+            key to MomentDraft(p.getProperty("draft.$i.title"), corrections)
+        }.toMap()
         return AutoClipState(source = source, lines = lines, candidates = candidates, trims = trims,
             receipts = receipts, pending = pending, target = target, limit = limit,
             transcriptProvider = p.getProperty("transcriptProvider", "Local speech"),
             momentProvider = p.getProperty("momentProvider", "Local"),
             speechModel = p.getProperty("speechModel", ""), language = p.getProperty("language", "auto"),
             resumeToken = p.getProperty("resumeToken", "").takeIf { it.matches(Regex("[A-Za-z0-9-]{0,80}")) } ?: "",
-            outputs = outputs, batch = batch, automatic = automatic)
+            outputs = outputs, batch = batch, automatic = automatic,
+            transcriptPlanJson = p.getProperty("transcriptPlan", "").take(256000),
+            momentPlanJson = p.getProperty("momentPlan", "").take(256000),
+            jobOptions = if (p.getProperty("jobOptions.exists") == "true") readBatchOptions(p, "jobOptions") else null,
+            selected = selected, drafts = drafts)
     }
 
-    companion object { private const val MAX_BYTES = 32L * 1024 * 1024 }
+    companion object {
+        private const val MAX_BYTES = 32L * 1024 * 1024
+        fun forProject(filesDir: File, project: String): AutoClipReviewStore {
+            val name = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(File(project).absolutePath.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it.toInt() and 255) } + ".properties"
+            return AutoClipReviewStore(File(File(filesDir, "auto-clip-reviews"), name))
+        }
+    }
 }

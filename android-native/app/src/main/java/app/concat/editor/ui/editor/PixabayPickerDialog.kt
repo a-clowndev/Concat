@@ -23,12 +23,12 @@ import java.io.File
 import org.json.JSONObject
 
 @Composable
-internal fun PixabayPickerDialog(onClose: () -> Unit, onPicked: (File) -> Unit) {
+internal fun PixabayPickerDialog(onClose: () -> Unit, onPicked: (File) -> Unit, initialQuery: String = "") {
     val context = LocalContext.current
     val app = context.applicationContext.concat
     val scope = rememberCoroutineScope()
     var key by remember { mutableStateOf("") } // ephemeral: never written to disk
-    var query by remember { mutableStateOf("") }
+    var query by remember { mutableStateOf(initialQuery.take(100)) }
     var results by remember { mutableStateOf<List<StockVideo>>(emptyList()) }
     var running by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
