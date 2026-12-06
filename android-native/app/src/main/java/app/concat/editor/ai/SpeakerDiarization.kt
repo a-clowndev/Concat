@@ -121,10 +121,9 @@ internal object LocalSpeakerDiarization {
                         }
                     }
                     check(samples.all { it.isFinite() }) { "Invalid speaker PCM." }
-                    val segments = diarizer.processWithCallback(samples,{ done,total,_ ->
-                        progress("Detecting speakers",((offset+count*(done.toDouble()/total.coerceAtLeast(1)))/totalSamples).toFloat().coerceIn(0f,1f))
-                        if(owner.isActive) 0 else 1
-                    })
+                    val callback = SpeakerProgressCallback(offset, count, totalSamples, { owner.isActive }, progress)
+                    callback.requireNativeAbi()
+                    val segments = diarizer.processWithCallback(samples, callback)
                     owner.ensureActive()
                     require(segments.all { it.start.isFinite() && it.end.isFinite() && it.start>=0 && it.end>it.start &&
                         it.end <= length+.03 && it.speaker>=0 }) { "Speaker model returned invalid timing." }

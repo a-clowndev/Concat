@@ -54,3 +54,21 @@ word-level effects for correct label timing. Source-local anonymous speaker IDs
 are estimates; no voiceprint persists. The optional runtime increases APK size
 (the ARM64 native library is ~24 MB uncompressed); model weights are downloaded
 only when enabled.
+
+### API 35 JNI regression (build #30)
+
+Both APK builds and API 30 smoke succeeded. API 35 failed during the real
+diarization gate with SIGABRT: Sherpa 2.0.3 calls GetMethodID for
+`invoke(IIJ)Ljava/lang/Integer;`, but the Kotlin 2.1 invokedynamic lambda
+in the app's dex implemented only erased Function3. The full crash artifact
+confirmed this exact missing method; it was not a Whisper, model-download,
+GPU, or export failure.
+
+A concrete `SpeakerProgressCallback` function class now exposes the required
+primitive-argument, boxed-return overload, verifies its ABI before entering JNI,
+and preserves progress and cooperative cancellation. Kotlin 2.1.0 with
+`-Xlambdas=indy -jvm-target 17` reproduced the missing method in the old
+lambda and resolved it with the new class. The focused CI regression checks
+the exact signature, progress, and cancellation, and the real API 35 speaker
+inference/review persistence gate remains mandatory. APK release acceptance
+still requires the new emulator run.
