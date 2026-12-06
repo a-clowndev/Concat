@@ -90,3 +90,19 @@ internal fun findMoments(lines: List<SpeechLine>, duration: Double, target: Doub
     val high = chosen.first().score
     return chosen.map { it.copy(score = if (high == low) 60 else (60 + 39.0 * (it.score - low) / (high - low)).toInt().coerceIn(60, 99)) }.filter { it.score >= minScore }
 }
+
+/** Explain an empty result without silently relaxing explicit duration/score bounds. */
+internal fun noMomentsMessage(lines: List<SpeechLine>, duration: Double, target: Double,
+    minSeconds: Int, maxSeconds: Int, minScore: Int, local: Boolean): String {
+    val minimum = if (minSeconds > 0) minSeconds.toDouble() else target * .6
+    val maximum = if (maxSeconds > 0) maxSeconds.toDouble() else minOf(90.0, target * 1.2)
+    val valid = lines.filter { it.text.isNotBlank() }
+    fun seconds(value: Double) = String.format(java.util.Locale.ROOT, "%.1f", value)
+    if (valid.isEmpty()) return "No usable speech was found. Check the audio and speech language."
+    val speechSpan = valid.maxOf { it.end } - valid.minOf { it.start }
+    val actual = minOf(duration, speechSpan)
+    if (actual < minimum) return "Only ${seconds(actual)}s of transcript span is available for the ${seconds(minimum)}s minimum. Retry with a shorter target or lower minimum duration."
+    val score = if (minScore > 0) " and score ≥ $minScore" else ""
+    val origin = if (local) "No local transcript window" else "The ranking provider returned no moment"
+    return "$origin matched ${seconds(minimum)}–${seconds(maximum)}s$score. Retry with a shorter target, wider duration bounds, or a lower score threshold."
+}

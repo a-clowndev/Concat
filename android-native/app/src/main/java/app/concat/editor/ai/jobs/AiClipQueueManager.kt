@@ -216,13 +216,14 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
     fun move(id: String, delta: Int) = action { it.move(id, delta) }
     fun retry(id: String) { action { it.requeue(id) }; start() }
 
-    fun retryWithSettings(id: String) {
+    fun retryWithSettings(id: String, target: Double, count: Int, ranking: AiPlan, useCurrentSpeechSettings: Boolean) {
         scope.launch {
         try {
             val repo = requireNotNull(repository)
             val job = requireNotNull(repo.get(id))
-            val t = app.aiSettings.plan(AiTask.TRANSCRIPT)
-            val m = app.aiSettings.plan(AiTask.MOMENT)
+            val t = if (useCurrentSpeechSettings) app.aiSettings.plan(AiTask.TRANSCRIPT) else AiPlan.fromJson(job.config.transcriptPlan)
+            val m = ranking
+            require(m.strategy.acceptsTarget(target)) { "Choose a duration within the strategy bounds." }
             require(!t.remote || t.routes.any { it.enabled }) { "Enable a speech provider or choose local speech in settings." }
             require(!m.remote || m.routes.any { it.enabled }) { "Enable a ranking provider or choose local ranking in settings." }
             require(!t.remote || job.config.language in setOf("auto", "id", "en")) {
@@ -239,7 +240,9 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
                 compatible.firstOrNull { it.id == recommended }?.id ?: compatible.firstOrNull()?.id
                     ?: error("No compatible local speech model.")
             } else job.config.localModel
-            val cfg = job.config.copy(transcriptPlan = t.json().toString(), momentPlan = m.json().toString(), localModel = selectedModel)
+            val cfg = job.config.copy(
+                transcriptPlan = if (useCurrentSpeechSettings) t.json().toString() else job.config.transcriptPlan,
+                momentPlan = m.json().toString(), localModel = selectedModel, target = target, count = count)
             if (job.project.isNotBlank()) {
                 withContext(Dispatchers.IO) {
                     val previous = AutoClipReviewStore.forProject(app.filesDir, job.project).load()
@@ -247,7 +250,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
                 }
             }
             require(repo.get(id) == job) { "The queue job changed; select retry again." }
-            repo.reconfigure(id, cfg.transcriptPlan, cfg.momentPlan, cfg.localModel)
+            repo.reconfigure(id, cfg.transcriptPlan, cfg.momentPlan, cfg.localModel, cfg.target, cfg.count)
             describeActive()
             start()
         } catch (e: CancellationException) { throw e }

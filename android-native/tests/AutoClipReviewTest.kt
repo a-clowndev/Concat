@@ -61,6 +61,12 @@ fun main() {
         check(AutomaticPipeline(30.0, 5).count == 5)
         val rich = options.copy(aspect = "portrait", reframe = "face", resolution = 1080, quality = "Higher",
             autoEmoji = true, hookZoom = true, brollPaths = listOf("/a.mp4", "/b.jpg"), autoBroll = true, brollTransition = true, stockBroll = true)
+        val shortSpeech = listOf(SpeechLine(1.0, 13.0, "Ini video pendek"))
+        check(findMoments(shortSpeech, 15.0, 45.0).isEmpty())
+        check(findMoments(shortSpeech, 15.0, 15.0).isNotEmpty())
+        check(noMomentsMessage(shortSpeech, 15.0, 45.0, 0, 0, 0, true).contains("12.0s"))
+        check(noMomentsMessage(listOf(SpeechLine(0.0, 40.0, "long speech")), 60.0, 45.0, 0, 0, 85, true).contains("85"))
+        check(noMomentsMessage(emptyList(), 40.0, 30.0, 0, 0, 0, true).contains("No usable speech"))
         val nativePlan = NativeTemplatePlan("/templates/duet", "Duet", "a".repeat(64), listOf(
             NativeSlotBinding("primary", "Speaker", "video", 5.0, "primary"),
             NativeSlotBinding("angle", "Guest", "video", 5.0, "camera", "/guest.mp4", 1.0),

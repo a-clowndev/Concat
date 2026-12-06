@@ -130,11 +130,13 @@ internal class ClipJobQueue(private val file: File) {
 
     /** Provider reconfiguration is an explicit exception to immutable job settings.
      * The durable refreshPlans marker forces idempotent review invalidation before claiming work. */
-    @Synchronized fun reconfigure(id: String, transcriptPlan: String, momentPlan: String, localModel: String? = null): ClipQueueJob {
+    @Synchronized fun reconfigure(id: String, transcriptPlan: String, momentPlan: String, localModel: String? = null,
+        target: Double? = null, count: Int? = null): ClipQueueJob {
         val before = requireNotNull(get(id))
         require(before.phase == ClipJobPhase.ANALYSIS &&
             before.status in setOf(ClipJobStatus.PAUSED, ClipJobStatus.CANCELLED, ClipJobStatus.FAILED))
-        val after = before.copy(config = before.config.copy(transcriptPlan = transcriptPlan, momentPlan = momentPlan, localModel = localModel ?: before.config.localModel),
+        val after = before.copy(config = before.config.copy(transcriptPlan = transcriptPlan, momentPlan = momentPlan, localModel = localModel ?: before.config.localModel,
+            target = target ?: before.config.target, count = count ?: before.config.count),
             status = ClipJobStatus.WAITING, stage = "Waiting · updated AI settings", progress = 0f,
             error = "", refreshPlans = true, step = ClipJobStep.SOURCE)
         set(mutable.value.map { if (it.id == id) after else it })
@@ -261,7 +263,8 @@ internal fun refreshQueueReview(previous: AutoClipState, config: ClipJobConfig):
     }
     val speechChanged = previous.transcriptPlanJson != config.transcriptPlan ||
         (previous.lines.isEmpty() && modelExpected.isNotBlank() && previous.speechModel != modelExpected)
-    val rankChanged = speechChanged || previous.momentPlanJson != config.momentPlan
+    val rankChanged = speechChanged || previous.momentPlanJson != config.momentPlan ||
+        previous.target != config.target || previous.limit != config.count
     if (!rankChanged) return previous
     require(previous.batch == null && previous.pending.isEmpty()) {
         "Resume or finish the pending export before changing AI settings."

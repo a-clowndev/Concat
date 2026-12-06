@@ -485,7 +485,8 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             } == true) draft else draft.copy(editChoice = "none")
                     },
                     selected = it.selected?.intersect(ids) ?: ids, target = target, limit = count,
-                    error = if (result.value.isEmpty()) "No moments match this duration. Try a shorter target." else null) }
+                    error = if (result.value.isEmpty()) noMomentsMessage(before.lines, source.length, target, plan.strategy.minSeconds,
+                        plan.strategy.maxSeconds, plan.strategy.minScore, result.source == "Local") else null) }
                 checkpoint()
                 if (continueBatch) onRanked?.invoke(result.value)
             } catch (e: CancellationException) {

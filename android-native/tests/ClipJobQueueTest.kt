@@ -89,6 +89,19 @@ fun main() {
         check(revisedRank.outputs == listOf(output) && revisedRank.candidates.isEmpty() && revisedRank.selected == null &&
             revisedRank.trims.isEmpty() && revisedRank.drafts.isEmpty() && revisedRank.automatic != null)
         check(refreshQueueReview(revisedRank, reroute.config) == revisedRank)
+        // Duration-only retry preserves downloaded footage, usable ASR and output receipts.
+        val durationOnly = refreshQueueReview(analysis.copy(target = config.target, limit = config.count), config.copy(target = 15.0, count = 2))
+        check(durationOnly.target == 15.0 && durationOnly.limit == 2 && durationOnly.automatic?.target == 15.0)
+        check(durationOnly.lines == analysis.lines && durationOnly.resumeToken == "retained-token" &&
+            durationOnly.outputs == analysis.outputs && durationOnly.candidates.isEmpty())
+        check(refreshQueueReview(durationOnly, config.copy(target = 15.0, count = 2)) == durationOnly)
+        val durationQueue = ClipJobQueue(dir.resolve("duration-retry.properties"))
+        durationQueue.add(listOf(a.copy(project = "/p", localFile = "/source.mp4")))
+        durationQueue.claim()
+        durationQueue.update(a.id) { it.copy(status = ClipJobStatus.FAILED, step = ClipJobStep.MOMENTS) }
+        val shortened = durationQueue.reconfigure(a.id, config.transcriptPlan, config.momentPlan, target = 15.0, count = 2)
+        check(shortened.config.target == 15.0 && shortened.config.count == 2 && shortened.project == "/p" && shortened.localFile == "/source.mp4")
+        check(ClipJobQueue(dir.resolve("duration-retry.properties")).get(a.id) == shortened)
         val revisedSpeech = refreshQueueReview(analysis, reroute.config.copy(transcriptPlan = "{new speech}"))
         check(revisedSpeech.source == source && revisedSpeech.lines.isEmpty() && revisedSpeech.resumeToken != "retained-token")
         check(revisedSpeech.outputs == listOf(output))

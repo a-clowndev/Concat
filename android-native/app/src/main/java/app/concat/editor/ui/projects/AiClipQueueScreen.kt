@@ -354,10 +354,31 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
         text = { Text(stringResource(R.string.phoneAiClip_theSourceProjectCompletedEditable)) },
         confirmButton = { TextButton(onClick = { queue.remove(job.id); confirmRemove = null }) { Text(stringResource(R.string.phoneAiClip_remove)) } },
         dismissButton = { TextButton(onClick = { confirmRemove = null }) { Text(stringResource(R.string.phoneAiClip_cancel)) } }) }
-    confirmClone?.let { job -> AlertDialog(onDismissRequest = { confirmClone = null }, title = { Text(stringResource(R.string.phoneAiClip_retryWithCurrentProviderSettings)) },
-        text = { Text(stringResource(R.string.aiClipQueue_retry_reuse)) },
-        confirmButton = { TextButton(onClick = { confirmClone = null; queue.retryWithSettings(job.id) }) { Text(stringResource(R.string.phoneAiClip_resumeRetry)) } },
-        dismissButton = { TextButton(onClick = { confirmClone = null }) { Text(stringResource(R.string.phoneAiClip_cancel)) } }) }
+    confirmClone?.let { job ->
+        var retryTarget by remember(job.id) { mutableDoubleStateOf(job.config.target) }
+        var retryCount by remember(job.id) { mutableIntStateOf(job.config.count) }
+        var retryPlan by remember(job.id) { mutableStateOf(AiPlan.fromJson(job.config.momentPlan)) }
+        var updateSpeech by remember(job.id) { mutableStateOf(false) }
+        val currentRanking = remember(job.id) { app.aiSettings.plan(AiTask.MOMENT) }
+        AlertDialog(onDismissRequest = { confirmClone = null }, title = { Text("Retry analysis with settings") },
+            text = { Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Keep this source video and its saved transcript. Adjust the duration or ranking criteria and find moments again.", color = ConcatColors.fgMuted)
+                ClipOptionChoices("Target duration", (listOf(10, 15, 20, 30, 45, 60, 90) + retryTarget.toInt()).distinct().sorted()
+                    .map { it.toString() to "${it}s" }, retryTarget.toInt().toString()) { retryTarget = it.toDouble() }
+                ClipOptionChoices("Maximum clips", (1..6).map { it.toString() to "Top $it" }, retryCount.toString()) { retryCount = it.toInt() }
+                PlanPicker(stringResource(R.string.phoneAiClip_rankingProvider), currentRanking, retryPlan, true) {
+                    retryPlan = it.copy(customPrompt = retryPlan.customPrompt, strategy = retryPlan.strategy)
+                }
+                MomentStrategyControls(retryPlan, true) { retryPlan = it }
+                if (!retryPlan.strategy.acceptsTarget(retryTarget)) Text("Choose a target within the strategy bounds, or reset its duration limits.", color = ConcatColors.warn)
+                OptionToggle("Use current speech provider settings (may transcribe again)", updateSpeech, true) { updateSpeech = it }
+            } },
+            confirmButton = { TextButton(enabled = retryPlan.strategy.acceptsTarget(retryTarget) && (!retryPlan.remote || retryPlan.routes.any { it.enabled }),
+                onClick = { confirmClone = null; queue.retryWithSettings(job.id, retryTarget, retryCount, retryPlan, updateSpeech) }) {
+                Text(stringResource(R.string.phoneAiClip_resumeRetry))
+            } },
+            dismissButton = { TextButton(onClick = { confirmClone = null }) { Text(stringResource(R.string.phoneAiClip_cancel)) } })
+    }
     (error ?: message ?: models.error)?.let { value -> AlertDialog(onDismissRequest = {
         error = null; queue.dismissMessage(); app.models.dismissError()
     }, text = { Text(value) }, confirmButton = { TextButton(onClick = {
