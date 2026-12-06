@@ -287,12 +287,17 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
                         automatic.options ?: options)
                     val job = projectClipJob(state.originProject.ifBlank { project }, file.name, source, file.absolutePath,
                         cfg, state.analysisId)
-                    scope.launch {
-                        try {
-                            model.flushReview()
-                            if (app.clipQueue.submitProject(job) != null) onBack()
-                            else error = app.clipQueue.message.value ?: "Could not resume background analysis."
-                        } catch (e: Exception) { error = e.message ?: "Could not save review." }
+                    if (!saving) {
+                        saving = true
+                        scope.launch {
+                            try {
+                                model.flushReview()
+                                if (app.clipQueue.submitProject(job) != null) onBack()
+                                else error = app.clipQueue.message.value ?: "Could not resume background analysis."
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { error = e.message ?: "Could not save review." }
+                            finally { saving = false }
+                        }
                     }
                 } else model.resumeAutomatic(null)
             } },

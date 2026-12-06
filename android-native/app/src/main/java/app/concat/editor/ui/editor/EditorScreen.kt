@@ -227,7 +227,9 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                 // before the process-owned worker is allowed to open it.
                 model.stopMomentPreview()
                 application.concat.api.save(path)
-                if (autoClip.state.value.source != null) autoClip.flushReview()
+                // Also serialize an empty/reset review. Its earlier async save
+                // must finish before the queue publishes a new analysis alias.
+                autoClip.flushReview()
             } catch (e: Exception) {
                 queueHandoff = false
                 autoClip.state.value = autoClip.state.value.copy(error = e.message ?: "Could not save project.")

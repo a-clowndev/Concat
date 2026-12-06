@@ -385,6 +385,17 @@ object Smoke {
                         check(exact.offset > original.offset && exact.clip != original.clip)
                         app.api.save(result.project)
                         app.api.close(result.project, save = false)
+                        // Reset queues an asynchronous review write. Drain that
+                        // write before handing the project to a different owner.
+                        val handoff = AutoClipViewModel(app, result.project, "smoke-editor-handoff")
+                        withTimeout(10_000) { handoff.state.first { !it.running } }
+                        check(handoff.state.value.analysisId == result.reviewId)
+                        handoff.reset()
+                        handoff.flushReview()
+                        check(handoff.state.value.source == null)
+                        handoff.releaseQueueController()
+                        check(AutoClipReviewStore.forProject(app.filesDir, result.project).load().source == null)
+                        check(queue.review(result)?.source == original)
                         val editorJob = projectClipJob(result.project, "Editor background source", exact,
                             requireNotNull(review.assetFile()).absolutePath,
                             result.config.copy(automatic = false, render = defaultClipOptions()))
