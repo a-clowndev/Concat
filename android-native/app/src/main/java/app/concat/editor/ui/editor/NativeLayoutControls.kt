@@ -32,7 +32,7 @@ import org.json.JSONObject
 
 /** Copy private document-picker media once. It survives UI dismissal, job
  * restart, and permission expiry, and is covered by the queue's asset cleanup. */
-private suspend fun copyLayoutAsset(context: Context, uri: Uri, kind: String): String = withContext(Dispatchers.IO) {
+internal suspend fun copyLayoutAsset(context: Context, uri: Uri, kind: String): String = withContext(Dispatchers.IO) {
     val resolver = context.contentResolver
     val mime = resolver.getType(uri).orEmpty()
     val display = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {

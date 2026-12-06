@@ -110,6 +110,43 @@ internal fun outputFingerprint(options: BatchOptions, candidate: MomentCandidate
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 }
 
+/** New analyses start with only the original footage. Every decoration is opt-in. */
+internal fun plainClipOptions() = BatchOptions(export = false, captions = false, style = "concat.highlight",
+    placement = "bottom", title = false, watermark = "", zoom = false, aspect = "source",
+    resolution = 1080, quality = "Recommended")
+
+/** Source-relative review bounds converted to absolute media milliseconds, without a timeline. */
+internal fun reviewPlaybackBounds(source: AutoClipSource, moment: MomentCandidate, trim: MomentTrim?): Pair<Int, Int> {
+    val range = moment.withTrim(trim, source.length)
+    val from = kotlin.math.ceil((source.offset + range.start) * 1000).toLong()
+    val end = kotlin.math.floor((source.offset + range.end) * 1000).toLong()
+    require(from >= 0 && end > from && end <= Int.MAX_VALUE) { "Moment cannot be previewed." }
+    return from.toInt() to end.toInt()
+}
+
+/** Proposed edits are opt-in, and must remain valid for the current source trim. */
+internal fun editorialChoices(moment: MomentCandidate, trim: MomentTrim?, fixedLayout: Boolean): Set<String> {
+    val from = trim?.start ?: moment.start
+    val to = trim?.end ?: moment.end
+    return buildSet {
+        add("none")
+        if (!fixedLayout) {
+            if (moment.cutMiddle?.let { it.first > from && it.second < to } == true) add("cut")
+            if (moment.hookReorder?.let { it.first > from && it.second <= to } == true) add("hook")
+        }
+    }
+}
+
+/** Apply styling to chosen moments without erasing their title, corrections or own edit choices. */
+internal fun quickEditDrafts(drafts: Map<MomentId, MomentDraft>, selected: Set<MomentId>, moment: MomentId,
+    options: BatchOptions, all: Boolean, editChoice: String): Map<MomentId, MomentDraft> {
+    val ids = if (all) selected + moment else setOf(moment)
+    return drafts + ids.associateWith { id ->
+        val old = drafts[id] ?: MomentDraft()
+        old.copy(renderOverride = options.forTemplate(), editChoice = if (id == moment) editChoice else old.editChoice)
+    }
+}
+
 /** Per-clip Quick Edit overrides only visual/audio styling. Export settings,
  * asset references and stock consent remain batch-owned. */
 internal fun BatchOptions.withQuickStyle(styleOptions: BatchOptions?): BatchOptions = styleOptions?.let {

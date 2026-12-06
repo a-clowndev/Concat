@@ -29,3 +29,7 @@ fi
 require_marker "smoke: persistent queue MP4 publication and revision-aware re-export passed"
 require_marker "smoke: native project archive restore and media relink passed"
 require_marker "smoke: transient native style preview preserves original project history"
+require_marker "smoke: P0 review and native separate output survive original timeline deletion and close"
+require_marker "smoke: P2 plain native Advanced Edit handoff preserves source format without captions or overlays"
+require_marker "smoke: headless AI Clip batch, saved word correction, native keyframes and durable receipt passed"
+require_marker "smoke: native multi-slot layout, exact source bindings, two-camera split and reopen passed"

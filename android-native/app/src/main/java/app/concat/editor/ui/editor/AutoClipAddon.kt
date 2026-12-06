@@ -515,13 +515,15 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         persistReview()
     }
 
-    fun setDraft(id: MomentId, draft: MomentDraft) {
+    fun setDraft(id: MomentId, draft: MomentDraft) = setDrafts(mapOf(id to draft))
+
+    fun setDrafts(drafts: Map<MomentId, MomentDraft>) {
         val current = state.value
         if (current.running || current.batch != null || current.automatic != null || current.pending.isNotEmpty() ||
-            current.candidates.none { it.id == id }) return
-        require(draft.corrections.keys.all { key -> key.line in current.lines.indices &&
-            (if (key.word == -1) current.lines[key.line].words.isEmpty() else key.word in current.lines[key.line].words.indices) })
-        state.update { it.copy(drafts = it.drafts + (id to draft)) }
+            !drafts.keys.all { id -> current.candidates.any { it.id == id } }) return
+        require(drafts.values.all { draft -> draft.corrections.keys.all { key -> key.line in current.lines.indices &&
+            (if (key.word == -1) current.lines[key.line].words.isEmpty() else key.word in current.lines[key.line].words.indices) } })
+        state.update { it.copy(drafts = it.drafts + drafts) }
         persistReview()
     }
 
@@ -649,9 +651,11 @@ internal class AutoClipViewModel(application: Application, private val path: Str
     fun separateOutputs(editor: EditorViewModel?, chosen: List<MomentCandidate>, export: Boolean,
         captions: Boolean, style: String, placement: String, title: Boolean, watermark: String, zoom: Boolean,
         brollFile: File? = null, leaseHeld: Boolean = false, resume: Boolean = false,
-        progressBar: Boolean = false, emoji: String = "", fade: Boolean = false, optionsOverride: BatchOptions? = null) {
+        progressBar: Boolean = false, emoji: String = "", fade: Boolean = false, optionsOverride: BatchOptions? = null,
+        onEditableReady: ((String) -> Unit)? = null) {
         val review = state.value
         val source = review.source ?: return
+        require(onEditableReady == null || (editor == null && !export && chosen.size == 1))
         if (review.batch != null && !resume) {
             state.update { it.copy(running = false, error = "Resume or clear the saved batch first.") }
             return
@@ -673,6 +677,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
             resolution = lastChoice.shortSide, fps = lastChoice.fps ?: 0, quality = lastChoice.quality.name)
         val pending = PendingBatch(chosen.map { it.id }, batchOptions)
         state.update { it.copy(running = true, stage = "Batch preparing", progress = 0f, error = null, batch = pending, automatic = null) }
+        var readyProject: String? = null
         val work: suspend () -> ProjectView? = {
             try {
                 checkpoint()
@@ -1003,6 +1008,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             state.update { st -> st.copy(outputs = st.outputs.map { if (it == saved) it.copy(published = published, publishedRevision = revision) else it }) }
                             checkpoint()
                         }
+                        readyProject = projectPath
                         completed++
                         state.update { it.copy(progress = completed.toFloat() / ranges.size) }
                     } finally {
@@ -1033,7 +1039,13 @@ internal class AutoClipViewModel(application: Application, private val path: Str
             }
         }
         if (editor != null) editor.edit("Auto Clip separate projects", work)
-        else remoteJob = viewModelScope.launch { work() }
+        else remoteJob = viewModelScope.launch {
+            work()
+            val finished = state.value
+            if (!batchCancel && finished.error == null && finished.batch == null && !finished.running) {
+                readyProject?.let { onEditableReady?.invoke(it) }
+            }
+        }
     }
 
     fun resumeBatch(editor: EditorViewModel?) {
@@ -1278,11 +1290,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
             initialEditChoice = current.editChoice, trim = state.trims[moment.id],
             onClose = { quickMoment = null },
             onSave = { options, all, editChoice ->
-                val candidates = if (all) (selected + moment).distinctBy { it.id } else listOf(moment)
-                candidates.forEach { m ->
-                    val draft = state.drafts[m.id] ?: MomentDraft()
-                    model.setDraft(m.id, draft.copy(renderOverride = options.forTemplate(), editChoice = if (m.id == moment.id) editChoice else draft.editChoice))
-                }
+                model.setDrafts(quickEditDrafts(state.drafts, checked, moment.id, options, all, editChoice))
                 quickMoment = null
             }, onReset = { model.setDraft(moment.id, current.copy(renderOverride = null, editChoice = "none")); quickMoment = null })
     }

@@ -2,13 +2,21 @@
 package app.concat.editor.ui.editor
 
 import android.app.Application
+import android.Manifest
+import android.content.pm.PackageManager
+import android.widget.VideoView
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,7 +31,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import app.concat.editor.ai.providers.AiPlan
+import app.concat.editor.ai.providers.AiTask
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
+import app.concat.editor.R
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -33,6 +51,7 @@ import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.theme.ConcatType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -41,7 +60,8 @@ import java.io.File
 @Composable
 internal fun AiClipReviewScreen(project: String, analysisId: String?, session: Int,
     onBack: () -> Unit, onOpenEditor: (String, String?) -> Unit) {
-    val application = LocalContext.current.applicationContext as Application
+    val context = LocalContext.current
+    val application = context.applicationContext as Application
     val app = application.concat
     val model: AutoClipViewModel = viewModel(
         key = "review:${analysisId ?: project}:$session",
@@ -54,6 +74,27 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
     var error by remember { mutableStateOf<String?>(null) }
     var more by rememberSaveable { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
+    var quickMoment by remember { mutableStateOf<MomentCandidate?>(null) }
+    var trimMoment by remember { mutableStateOf<MomentCandidate?>(null) }
+    var correctionMoment by remember { mutableStateOf<MomentCandidate?>(null) }
+    var previewMoment by remember { mutableStateOf<MomentCandidate?>(null) }
+    var previewFrom by remember { mutableStateOf<Double?>(null) }
+    var renderSettings by rememberSaveable { mutableStateOf(false) }
+    var rankSettings by rememberSaveable { mutableStateOf(false) }
+    var stockPicker by remember { mutableStateOf(false) }
+    var copyingAssets by remember { mutableStateOf(false) }
+    var notificationAsked by rememberSaveable { mutableStateOf(false) }
+    var afterPermission by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        val action = afterPermission; afterPermission = null; action?.invoke()
+    }
+    fun startWork(action: () -> Unit) {
+        if (!notificationAsked && Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationAsked = true; afterPermission = action
+            permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else action()
+    }
     val source = state.source
     val file = state.assetFile(project)
     val physicallyReadable = file?.isFile == true && file.canRead()
@@ -65,17 +106,36 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
         }
     }
     val readable = physicallyReadable && verified == true
-    val editable = !state.running && !queueRunning && !saving && state.pending.isEmpty() &&
+    val editable = !state.running && !queueRunning && !saving && !copyingAssets && afterPermission == null && state.pending.isEmpty() &&
         state.batch == null && state.automatic == null && source != null
     val selectedIds = state.selected ?: state.candidates.map { it.id }.toSet()
     val selected = state.candidates.filter { it.id in selectedIds }
     val options = state.jobOptions ?: defaultClipOptions()
-    val outputReady = editable && selected.isNotEmpty() && readable && options.layoutReady
+    fun compatible(moment: MomentCandidate) = (state.drafts[moment.id]?.editChoice ?: "none") in
+        editorialChoices(moment, state.trims[moment.id], options.nativeTemplate != null)
+    val layoutReady = options.layoutReady && options.managedAssets.all { File(it).isFile }
+    val outputReady = editable && selected.isNotEmpty() && readable && layoutReady && selected.all(::compatible)
+    val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
+        if (uris.isNotEmpty() && editable) scope.launch {
+            copyingAssets = true
+            try {
+                val current = model.state.value.jobOptions ?: defaultClipOptions()
+                val paths = uris.take(10 - current.assets.size).map { uri ->
+                    val kind = if (context.contentResolver.getType(uri)?.startsWith("image/") == true) "image" else "video"
+                    copyLayoutAsset(context, uri, kind)
+                }
+                model.setOptions(current.copy(broll = "", brollPaths = (current.assets + paths).distinct().take(10)))
+                error = null
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { error = e.message ?: "Could not import B-roll." }
+            finally { copyingAssets = false }
+        }
+    }
     val relink = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(model::relinkSource)
     }
     fun flushAnd(action: () -> Unit) {
-        if (saving || state.running) return
+        if (saving || state.running || copyingAssets) return
         saving = true
         scope.launch {
             try {
@@ -86,23 +146,88 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
             finally { saving = false }
         }
     }
-    fun create(export: Boolean) {
-        model.separateOutputs(null, selected, export, options.captions, options.style, options.placement,
-            options.title, options.watermark, options.zoom, optionsOverride = options.copy(export = export))
+    fun create(export: Boolean, moments: List<MomentCandidate> = selected, open: Boolean = false) {
+        error = null
+        startWork {
+            model.separateOutputs(null, moments, export, options.captions, options.style, options.placement,
+                options.title, options.watermark, options.zoom, optionsOverride = options.copy(export = export),
+                onEditableReady = if (open) { path -> onOpenEditor(path, null) } else null)
+        }
     }
-    BackHandler { if (!state.running && !saving) flushAnd(onBack) }
+    if (stockPicker) PixabayPickerDialog(onClose = { stockPicker = false }, onPicked = {
+        val current = model.state.value.jobOptions ?: defaultClipOptions()
+        model.setOptions(current.copy(broll = "", brollPaths = (current.assets + it.absolutePath).distinct().take(10)))
+        stockPicker = false
+    })
+    if (renderSettings) AlertDialog(onDismissRequest = { if (!copyingAssets) renderSettings = false },
+        title = { Text(stringResource(R.string.phoneAiReview_sharedSettings)) },
+        text = { Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Text(stringResource(R.string.phoneAiReview_plainExplain), color = ConcatColors.fgMuted)
+            TextButton(enabled = editable, onClick = { model.setOptions(defaultClipOptions()) }) { Text(stringResource(R.string.phoneAiReview_resetRecipe)) }
+            Text(stringResource(R.string.phoneAiReview_preserveOverrides), style = ConcatType.label, color = ConcatColors.fgMuted)
+            ClipRenderOptions(options, editable, model::setOptions,
+                { gallery.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
+                { stockPicker = true }, previewSource = file?.takeIf { readable }?.absolutePath,
+                previewTitle = selected.firstOrNull()?.title.orEmpty(), previewCaption = selected.firstOrNull()?.text.orEmpty(),
+                previewOffset = (source?.offset ?: 0.0) + (selected.firstOrNull()?.let { state.trims[it.id]?.start ?: it.start } ?: 0.0))
+            if (copyingAssets) LinearProgressIndicator(Modifier.fillMaxWidth())
+            error?.let { Text(it, color = ConcatColors.warn) }
+        } }, confirmButton = { TextButton(enabled = !copyingAssets, onClick = { renderSettings = false }) { Text(stringResource(R.string.phoneAiReview_done)) } })
+    if (rankSettings) {
+        val default = remember { app.aiSettings.plan(AiTask.MOMENT) }
+        var plan by remember { mutableStateOf(state.momentPlanJson.takeIf { it.isNotBlank() }?.let { runCatching { AiPlan.fromJson(it) }.getOrNull() } ?: default) }
+        var target by remember { mutableDoubleStateOf(state.target) }
+        var count by remember { mutableIntStateOf(state.limit) }
+        AlertDialog(onDismissRequest = { rankSettings = false }, title = { Text(stringResource(R.string.phoneAiReview_rerank)) },
+            text = { Column(Modifier.heightIn(max = 430.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.phoneAiReview_rerankExplain), color = ConcatColors.fgMuted)
+                PlanPicker("Ranking provider", default, plan, editable) { plan = it.copy(customPrompt = plan.customPrompt, strategy = plan.strategy) }
+                MomentStrategyControls(plan, editable) { plan = it }
+                ClipOptionChoices("Target duration", listOf(15, 30, 45, 60, 90).map { it.toString() to "${it}s" }, target.toInt().toString(), editable) { target = it.toDouble() }
+                Text("Maximum moments: $count")
+                Slider(count.toFloat(), { count = it.toInt() }, valueRange = 1f..6f, steps = 4, enabled = editable)
+                if (!plan.strategy.acceptsTarget(target)) Text(stringResource(R.string.phoneAiReview_strategyBounds), color = ConcatColors.warn)
+            } }, confirmButton = { TextButton(enabled = editable && state.lines.isNotEmpty() && plan.strategy.acceptsTarget(target), onClick = {
+                rankSettings = false; model.setMomentPlan(plan); startWork { model.rank(target, count) }
+            }) { Text(stringResource(R.string.phoneAiReview_rankSaved)) } }, dismissButton = { TextButton(onClick = { rankSettings = false }) { Text(stringResource(R.string.phoneAiReview_cancel)) } })
+    }
+    quickMoment?.let { moment ->
+        val draft = state.drafts[moment.id] ?: MomentDraft()
+        QuickMomentDialog(moment, options.withQuickStyle(draft.renderOverride), file?.takeIf { readable }?.absolutePath,
+            (source?.offset ?: 0.0) + (state.trims[moment.id]?.start ?: moment.start), draft.editChoice, state.trims[moment.id],
+            onClose = { quickMoment = null }, onSave = { value, all, choice ->
+                model.setDrafts(quickEditDrafts(state.drafts, selectedIds, moment.id, value, all, choice)); quickMoment = null
+            }, onReset = { model.setDraft(moment.id, draft.copy(renderOverride = null, editChoice = "none")); quickMoment = null })
+    }
+    trimMoment?.let { moment ->
+        if (source != null) ReviewTrimDialog(source, moment, state.trims[moment.id],
+            onClose = { trimMoment = null }, onSave = { model.setTrim(moment, it); trimMoment = null })
+    }
+    correctionMoment?.let { moment ->
+        var seek by remember(moment.id) { mutableStateOf<Double?>(null) }
+        MomentCorrectionDialog(moment, moment.withTrim(state.trims[moment.id], source?.length), state.lines,
+            state.drafts[moment.id], seek ?: -1.0, onSeek = { seek = it },
+            onPlay = { previewFrom = seek; previewMoment = moment }, onClose = { correctionMoment = null },
+            onSave = { model.setDraft(moment.id, it); correctionMoment = null })
+    }
+    previewMoment?.let { moment ->
+        if (source != null && readable && file != null) ReviewPlaybackDialog(file, source, moment, state.trims[moment.id], previewFrom) {
+            previewMoment = null; previewFrom = null
+        }
+    }
+    BackHandler { if (!state.running && !saving && !copyingAssets) flushAnd(onBack) }
     LaunchedEffect(state.analysisId) {
         if (state.analysisId.isNotBlank() && !state.running) model.persistReview()
     }
     Column(Modifier.fillMaxSize().background(ConcatColors.page).safeDrawingPadding().padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { flushAnd(onBack) }, enabled = !state.running && !saving) { Text("Back") }
-            Text("Review moments", modifier = Modifier.weight(1f), style = ConcatType.title, color = ConcatColors.fg)
+            TextButton(onClick = { flushAnd(onBack) }, enabled = !state.running && !saving && !copyingAssets) { Text(stringResource(R.string.phoneAiReview_back)) }
+            Text(stringResource(R.string.phoneAiReview_review), modifier = Modifier.weight(1f), style = ConcatType.title, color = ConcatColors.fg)
             Box {
-                TextButton(onClick = { more = true }, enabled = !state.running && !saving && source != null) { Text("More") }
+                TextButton(onClick = { more = true }, enabled = !state.running && !saving && source != null) { Text(stringResource(R.string.phoneAiReview_more)) }
                 DropdownMenu(more, onDismissRequest = { more = false }) {
-                    DropdownMenuItem(text = { Text("Append to original timeline") },
+                    DropdownMenuItem(text = { Text(stringResource(R.string.phoneAiReview_append)) },
                         enabled = !queueRunning && File(project).isDirectory,
                         onClick = {
                             more = false
@@ -117,7 +242,11 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
                                 }
                             }
                         })
-                    DropdownMenuItem(text = { Text("Relink original video") },
+                    DropdownMenuItem(text = { Text(stringResource(R.string.phoneAiReview_renderMenu)) }, enabled = editable,
+                        onClick = { more = false; renderSettings = true })
+                    DropdownMenuItem(text = { Text(stringResource(R.string.phoneAiReview_rerank)) }, enabled = editable && state.lines.isNotEmpty(),
+                        onClick = { more = false; rankSettings = true })
+                    DropdownMenuItem(text = { Text(stringResource(R.string.phoneAiReview_relink)) },
                         enabled = state.sourceIdentity != null && !queueRunning,
                         onClick = { more = false; relink.launch(arrayOf("video/*")) })
                 }
@@ -126,35 +255,35 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
         if (source != null) {
             Text(file?.name.orEmpty(), color = ConcatColors.fgMuted, style = ConcatType.label)
             if (verified == null && physicallyReadable) {
-                Text("Checking original media…", color = ConcatColors.fgMuted)
+                Text(stringResource(R.string.phoneAiReview_checking), color = ConcatColors.fgMuted)
             } else if (!readable) {
-                Text("Original media is offline or changed. Your moments and projects are preserved.", color = ConcatColors.warn)
+                Text(stringResource(R.string.phoneAiReview_offline), color = ConcatColors.warn)
                 OutlinedButton(onClick = { relink.launch(arrayOf("video/*")) },
                     enabled = !state.running && !queueRunning && state.sourceIdentity != null,
-                    modifier = Modifier.fillMaxWidth()) { Text("Relink original video") }
-                if (state.sourceIdentity == null) Text("Legacy analysis: restore its original recorded path.", color = ConcatColors.fgMuted)
+                    modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiReview_relink)) }
+                if (state.sourceIdentity == null) Text(stringResource(R.string.phoneAiReview_legacy), color = ConcatColors.fgMuted)
             }
         }
-        if (queueRunning) Text("Queue is active. Wait before changing this review.", color = ConcatColors.fgMuted)
+        if (queueRunning) Text(stringResource(R.string.phoneAiReview_queueActive), color = ConcatColors.fgMuted)
         if (state.running) {
             Text(state.stage, color = ConcatColors.fg)
             LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth())
-            if (state.stage != "Loading review") TextButton(onClick = model::cancel) { Text("Cancel") }
+            if (state.stage != "Loading review") TextButton(onClick = model::cancel) { Text(stringResource(R.string.phoneAiReview_cancel)) }
         }
         (error ?: state.error)?.let { Text(it, color = ConcatColors.warn) }
-        if (state.pending.isNotEmpty()) Text("Recover the saved append in the original timeline before continuing.", color = ConcatColors.warn)
+        if (state.pending.isNotEmpty()) Text(stringResource(R.string.phoneAiReview_recoverAppend), color = ConcatColors.warn)
         if (state.batch != null || state.automatic != null) {
-            Text("An unfinished batch is saved. Resume it to keep completed projects.", color = ConcatColors.fg)
-            OutlinedButton(onClick = { if (state.batch != null) model.resumeBatch(null) else model.resumeAutomatic(null) },
-                enabled = !state.running && !queueRunning && !saving, modifier = Modifier.fillMaxWidth()) { Text("Resume saved work") }
-            if (state.batch != null) TextButton(onClick = model::clearBatch, enabled = !state.running && !queueRunning) { Text("Clear pending batch only") }
+            Text(stringResource(R.string.phoneAiReview_resumeBatchNotice), color = ConcatColors.fg)
+            OutlinedButton(onClick = { startWork { if (state.batch != null) model.resumeBatch(null) else model.resumeAutomatic(null) } },
+                enabled = !state.running && !queueRunning && !saving, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiReview_resume)) }
+            if (state.batch != null) TextButton(onClick = model::clearBatch, enabled = !state.running && !queueRunning) { Text(stringResource(R.string.phoneAiReview_clearBatch)) }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("${selected.size} of ${state.candidates.size} selected", color = ConcatColors.fg, modifier = Modifier.weight(1f))
+            Text(stringResource(R.string.phoneAiReview_selected, selected.size, state.candidates.size), color = ConcatColors.fg, modifier = Modifier.weight(1f))
             TextButton(onClick = {
                 model.selectMoments(if (selected.size == state.candidates.size) emptySet() else state.candidates.map { it.id }.toSet())
             }, enabled = editable && state.candidates.isNotEmpty()) {
-                Text(if (selected.size == state.candidates.size) "Clear" else "Select all")
+                Text(stringResource(if (selected.size == state.candidates.size) R.string.phoneAiReview_clear else R.string.phoneAiReview_selectAll))
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -166,7 +295,7 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list, verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (state.candidates.isEmpty() && !state.running) item {
-                Text("No saved moments. Retry analysis from the queue.", color = ConcatColors.fgMuted)
+                Text(stringResource(R.string.phoneAiReview_noMoments), color = ConcatColors.fgMuted)
             }
             itemsIndexed(state.candidates, key = { _, item -> "${item.start}:${item.end}" }) { index, moment ->
                 val trim = state.trims[moment.id]
@@ -188,15 +317,28 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
                         }
                     }
                     Text(moment.text.take(180), color = ConcatColors.fg)
+                    if (moment.reason.isNotBlank()) Text(moment.reason, color = ConcatColors.fgMuted, style = ConcatType.label)
+                    ReviewEditorialDetails(moment)
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(enabled = editable && readable, onClick = { previewFrom = null; previewMoment = moment }) { Text(stringResource(R.string.phoneAiReview_play)) }
+                        TextButton(enabled = editable, onClick = { trimMoment = moment }) { Text(stringResource(R.string.phoneAiReview_trim)) }
+                        TextButton(enabled = editable, onClick = { quickMoment = moment }) { Text(stringResource(R.string.phoneAiReview_quick)) }
+                        TextButton(enabled = editable && readable, onClick = { correctionMoment = moment }) { Text(stringResource(R.string.phoneAiReview_words)) }
+                    }
+                    if (!compatible(moment)) Text(stringResource(R.string.phoneAiReview_invalidEdit), color = ConcatColors.warn)
+                    OutlinedButton(onClick = { create(false, listOf(moment), open = true) },
+                        enabled = editable && readable && layoutReady && compatible(moment), modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiReview_advanced)) }
                     if (output != null) {
                         OutlinedButton(onClick = { flushAnd { onOpenEditor(output.project, null) } },
-                            enabled = !state.running && !queueRunning && !saving, modifier = Modifier.fillMaxWidth()) { Text("Open editable project") }
+                            enabled = !state.running && !queueRunning && !saving, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiReview_previous)) }
                     }
                 }
             }
         }
-        OutlinedButton(onClick = { create(false) }, enabled = outputReady, modifier = Modifier.fillMaxWidth()) { Text("Create editable projects") }
-        Button(onClick = { create(true) }, enabled = outputReady, modifier = Modifier.fillMaxWidth()) { Text("Export selected (${selected.size})") }
+        if (!layoutReady) Text(stringResource(R.string.phoneAiReview_missingAssets), color = ConcatColors.warn)
+        OutlinedButton(onClick = { renderSettings = true }, enabled = editable, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiReview_optionalRender)) }
+        OutlinedButton(onClick = { create(false) }, enabled = outputReady, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiReview_create)) }
+        Button(onClick = { create(true) }, enabled = outputReady, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiReview_export, selected.size)) }
     }
 }
 
@@ -219,4 +361,96 @@ private fun ReviewThumbnail(file: File?, at: Double) {
         contentAlignment = Alignment.Center) {
         thumbnail?.let { Image(it.asImageBitmap(), "Source thumbnail", Modifier.fillMaxSize(), contentScale = ContentScale.Crop) }
     }
+}
+
+
+@Composable
+private fun ReviewEditorialDetails(moment: MomentCandidate) {
+    if (listOf(moment.postCaption, moment.hashtags, moment.editAdvice, moment.opening, moment.closing).all { it.isBlank() }) return
+    var show by remember(moment.id) { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    TextButton(onClick = { show = !show }) { Text(stringResource(if (show) R.string.phoneAiReview_hideEditorial else R.string.phoneAiReview_editorial)) }
+    if (show) {
+        if (moment.opening.isNotBlank()) Text("Opening: ${moment.opening}", color = ConcatColors.fg)
+        if (moment.closing.isNotBlank()) Text("Closing: ${moment.closing}", color = ConcatColors.fg)
+        if (moment.editAdvice.isNotBlank()) Text("Suggested edits (not applied): ${moment.editAdvice}", color = ConcatColors.fgMuted)
+        val post = listOf(moment.postCaption, moment.hashtags).filter { it.isNotBlank() }.joinToString("\n")
+        if (post.isNotBlank()) {
+            Text(post, color = ConcatColors.fg)
+            TextButton(onClick = { clipboard.setText(AnnotatedString(post)) }) { Text(stringResource(R.string.phoneAiReview_copyPost)) }
+        }
+    }
+}
+
+@Composable
+private fun ReviewTrimDialog(source: AutoClipSource, moment: MomentCandidate, saved: MomentTrim?,
+    onClose: () -> Unit, onSave: (MomentTrim?) -> Unit) {
+    var start by remember(moment.id) { mutableStateOf((saved?.start ?: moment.start).toString()) }
+    var end by remember(moment.id) { mutableStateOf((saved?.end ?: moment.end).toString()) }
+    val trim = runCatching { MomentTrim(start.toDouble(), end.toDouble()) }.getOrNull()
+        ?.takeIf { it.inSource(source.length) && it.end - it.start >= .1 }
+    AlertDialog(onDismissRequest = onClose, title = { Text(stringResource(R.string.phoneAiReview_trimTitle)) },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Seconds relative to source window (0–${"%.2f".format(source.length)}). Original media and timeline are unchanged.")
+            OutlinedTextField(start, { start = it.take(20) }, label = { Text(stringResource(R.string.phoneAiReview_startSeconds)) }, singleLine = true)
+            OutlinedTextField(end, { end = it.take(20) }, label = { Text(stringResource(R.string.phoneAiReview_endSeconds)) }, singleLine = true)
+            if (trim == null) Text(stringResource(R.string.phoneAiReview_invalidRange), color = ConcatColors.warn)
+            else Text("Duration: ${"%.2f".format(trim.end - trim.start)}s", color = ConcatColors.fgMuted)
+            TextButton(onClick = { onSave(null) }) { Text(stringResource(R.string.phoneAiReview_restoreRange)) }
+        } }, confirmButton = { TextButton(enabled = trim != null, onClick = { onSave(trim) }) { Text(stringResource(R.string.phoneAiReview_saveTrim)) } },
+        dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.phoneAiReview_cancel)) } })
+}
+
+/** Playback never imports or mutates a native project. VideoView provides a raw source preview;
+ * native project creation still uses the frame-exact engine. */
+@Composable
+private fun ReviewPlaybackDialog(file: File, source: AutoClipSource, moment: MomentCandidate, trim: MomentTrim?,
+    seek: Double?, close: () -> Unit) {
+    val bounds = remember(source, moment.id, trim) { runCatching { reviewPlaybackBounds(source, moment, trim) }.getOrNull() }
+    var player by remember { mutableStateOf<VideoView?>(null) }
+    var ready by remember { mutableStateOf(false) }
+    var playing by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf(false) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) { player?.pause(); playing = false }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(player, playing, bounds) {
+        val video = player ?: return@LaunchedEffect
+        val (from, to) = bounds ?: return@LaunchedEffect
+        while (playing) {
+            if (video.currentPosition >= to) video.seekTo(from)
+            delay(40)
+        }
+    }
+    AlertDialog(onDismissRequest = close, title = { Text("Source preview · ${moment.title.take(35)}") }, text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (bounds != null && !error) AndroidView(factory = { context -> VideoView(context).apply {
+                player = this
+                setOnPreparedListener {
+                    val seekAt = seek?.let { (1000 * (source.offset + it)).toInt().coerceIn(bounds.first, bounds.second - 1) } ?: bounds.first
+                    seekTo(seekAt); ready = true
+                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) { start(); playing = true }
+                }
+                setOnCompletionListener { seekTo(bounds.first); if (playing) start() }
+                setOnErrorListener { _, _, _ -> error = true; playing = false; true }
+                setVideoPath(file.absolutePath)
+            } }, modifier = Modifier.fillMaxWidth().height(245.dp), onReset = null,
+                onRelease = { view -> view.stopPlayback(); if (player === view) player = null }, update = {})
+            if (bounds == null || error) Text(stringResource(R.string.phoneAiReview_previewError), color = ConcatColors.warn)
+            else {
+                Text(stringResource(R.string.phoneAiReview_previewExplain), color = ConcatColors.fgMuted)
+                Row {
+                    TextButton(enabled = ready, onClick = {
+                        if (playing) { player?.pause(); playing = false } else { player?.start(); playing = true }
+                    }) { Text(stringResource(if (playing) R.string.phoneAiReview_pause else R.string.phoneAiReview_play)) }
+                    TextButton(enabled = ready, onClick = { player?.seekTo(bounds.first) }) { Text(stringResource(R.string.phoneAiReview_replay)) }
+                }
+            }
+        }
+    }, confirmButton = { TextButton(onClick = close) { Text(stringResource(R.string.phoneAiReview_close)) } })
 }

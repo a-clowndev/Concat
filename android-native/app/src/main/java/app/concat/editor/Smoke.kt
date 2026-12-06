@@ -7,6 +7,7 @@ import android.util.Log
 import app.concat.editor.api.Commands
 import app.concat.editor.ai.jobs.ClipJobStatus
 import app.concat.editor.media.ProjectArchive
+import app.concat.editor.media.sourceVideoFormat
 import app.concat.editor.media.smokeMuxDownloadedTracks
 import app.concat.editor.api.ClipKind
 import app.concat.editor.api.CaptionSegment
@@ -14,6 +15,7 @@ import app.concat.editor.ui.editor.SpeechLine
 import app.concat.editor.ui.editor.TimedSpeechWord
 import app.concat.editor.ui.editor.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
@@ -147,7 +149,7 @@ object Smoke {
                     val candidate = MomentCandidate(.5, 1.5, "Tips penting", 90, "Original title", hookReorder = .9 to 1.3)
                     val timed = listOf(SpeechLine(.6, 1.3, "Tips penting",
                         listOf(TimedSpeechWord(.6, .85, "Tips"), TimedSpeechWord(.9, 1.3, "penting"))))
-                    val opts = defaultClipOptions().copy(export = false, title = true, progress = true, hookZoom = true,
+                    val opts = defaultClipOptions().copy(export = false, captions = true, aspect = "portrait", title = true, progress = true, hookZoom = true,
                         autoEmoji = true, resolution = 720, fps = 30, style = "concat.electric")
                     val recentsBefore = app.api.listProjects().map { it.path }
                     val previewAt = maxOf(0.0, (media.duration ?: 2.0) - .9)
@@ -220,7 +222,7 @@ object Smoke {
                     val detachedClip = detachedView.clips.single { it.kind == ClipKind.Video }
                     val detachedSource = checkNotNull(AutoClipSource.capture(detachedView, detachedClip.id))
                     val detachedStore = AutoClipReviewStore.forProject(app.filesDir, detachedPath)
-                    val detachedOptions = opts.copy(captions = false, title = false, progress = false, hookZoom = false, autoEmoji = false)
+                    val detachedOptions = plainClipOptions()
                     withContext(Dispatchers.IO) {
                         detachedStore.save(AutoClipState(source = detachedSource, candidates = listOf(candidate), lines = timed,
                             sourceIdentity = SourceAssetIdentity.read(clip), selected = setOf(candidate.id)))
@@ -235,19 +237,29 @@ object Smoke {
                     try {
                         val loaded = withTimeout(30_000) { detachedController.state.first { !it.running } }
                         check(loaded.candidates.single() == candidate && loaded.analysisId.isNotBlank())
+                        val advancedReady = CompletableDeferred<String>()
                         detachedController.separateOutputs(null, listOf(candidate), false, false, detachedOptions.style,
-                            detachedOptions.placement, false, "", false, optionsOverride = detachedOptions)
+                            detachedOptions.placement, false, "", false, optionsOverride = detachedOptions,
+                            onEditableReady = { advancedReady.complete(it) })
                         val finished = withTimeout(60_000) { detachedController.state.first { !it.running } }
                         check(finished.error == null && finished.batch == null) { finished.error.orEmpty() }
-                        val detachedOutput = app.api.open(finished.outputs.single().project)
+                        val readyPath = withTimeout(5_000) { advancedReady.await() }
+                        check(readyPath == finished.outputs.single().project && readyPath != detachedPath)
+                        val detachedOutput = app.api.open(readyPath)
                         try {
                             val cut = detachedOutput.clips.single { it.kind == ClipKind.Video }
                             check(kotlin.math.abs(cut.sourceStart - .5) < .04 && kotlin.math.abs(cut.duration - 1.0) < .04)
+                            check(detachedOutput.clips.all { it.kind == ClipKind.Video }) { "Plain output must not add decoration clips" }
+                            check(detachedOutput.tracks.none { it.captions != null }) { "Plain output must not add captions" }
+                            val format = sourceVideoFormat(app.api.request(JSONObject().put("method", "media.probe").put("path", clip.absolutePath)) as JSONObject)
+                            check(detachedOutput.width == format.width && detachedOutput.height == format.height)
+                            check(kotlin.math.abs(detachedOutput.fps - format.rateNum.toDouble() / format.rateDen) < 1e-6)
                         } finally { app.api.close(finished.outputs.single().project, save = false) }
                         check(withContext(Dispatchers.IO) {
                             AutoClipReviewStore.forAnalysis(app.filesDir, loaded.analysisId).load().outputs.size == 1
                         })
                         Log.i(TAG, "smoke: P0 review and native separate output survive original timeline deletion and close")
+                        Log.i(TAG, "smoke: P2 plain native Advanced Edit handoff preserves source format without captions or overlays")
                     } finally {
                         if (!detachedController.state.value.running) detachedController.releaseQueueController()
                         app.analysis.finish(detachedOwner)

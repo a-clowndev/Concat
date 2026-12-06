@@ -34,8 +34,7 @@ import app.concat.editor.concat
 import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.theme.ConcatType
 
-internal fun defaultClipOptions() = BatchOptions(true, true, "concat.highlight", "bottom",
-    true, "", false, aspect = "portrait", resolution = 1080, quality = "Recommended")
+internal fun defaultClipOptions() = plainClipOptions()
 
 @Composable
 internal fun PlanPicker(label: String, default: AiPlan, selected: AiPlan, enabled: Boolean, onSelect: (AiPlan) -> Unit) {

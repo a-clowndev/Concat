@@ -38,11 +38,11 @@ internal fun ClipTemplateControls(options: BatchOptions, enabled: Boolean, chang
     var pending by remember { mutableStateOf<SavedClipTemplate?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val builtIns = listOf(
-        SavedClipTemplate("Podcast · two synchronized cameras", 1, defaultClipOptions().copy(podcast = PodcastSplit(), aspect = "portrait", reframe = "fit", zoom = false, hookZoom = false)),
-        SavedClipTemplate("Podcast · active speaker", 1, defaultClipOptions().copy(reframe = "dominant", captionLayout = "short", hookZoom = true)),
-        SavedClipTemplate("Gaming · full frame + blur", 1, defaultClipOptions().copy(reframe = "fit", background = "blur", captions = false, title = false)),
-        SavedClipTemplate("Fancam · follow face", 1, defaultClipOptions().copy(reframe = "face", captions = false, title = false, progress = false, hookZoom = false)),
-        SavedClipTemplate("Education · readable", 1, defaultClipOptions().copy(style = "concat.editorial", captionLayout = "twoLines", background = "color"))
+        SavedClipTemplate("Podcast · two synchronized cameras", 1, defaultClipOptions().copy(captions = true, title = true, podcast = PodcastSplit(), aspect = "portrait", reframe = "fit", zoom = false, hookZoom = false)),
+        SavedClipTemplate("Podcast · active speaker", 1, defaultClipOptions().copy(aspect = "portrait", captions = true, title = true, reframe = "dominant", captionLayout = "short", hookZoom = true)),
+        SavedClipTemplate("Gaming · full frame + blur", 1, defaultClipOptions().copy(aspect = "portrait", reframe = "fit", background = "blur", captions = false, title = false)),
+        SavedClipTemplate("Fancam · follow face", 1, defaultClipOptions().copy(aspect = "portrait", reframe = "face", captions = false, title = false, progress = false, hookZoom = false)),
+        SavedClipTemplate("Education · readable", 1, defaultClipOptions().copy(aspect = "portrait", captions = true, title = true, style = "concat.editorial", captionLayout = "twoLines", background = "color"))
     )
     AlertDialog(onDismissRequest = { open = false }, title = { Text("Reusable AI render templates") },
         text = { Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -98,17 +98,19 @@ internal fun QuickMomentDialog(moment: MomentCandidate, initial: BatchOptions, s
     onSave: (BatchOptions, Boolean, String) -> Unit, onReset: () -> Unit) {
     var value by remember(moment.id) { mutableStateOf(initial) }
     var tab by remember { mutableStateOf(if (initial.nativeTemplate != null) "caption" else "hook") }
+    var showPreview by remember { mutableStateOf(false) }
     var all by remember { mutableStateOf(false) }
-    val from = trim?.start ?: moment.start
-    val to = trim?.end ?: moment.end
-    val choices = listOf("none" to "Original") + (
-        if (initial.nativeTemplate != null) emptyList() else listOfNotNull(moment.cutMiddle?.takeIf { it.first > from && it.second < to }?.let { "cut" to "Cut middle" },
-            moment.hookReorder?.takeIf { it.first > from && it.second <= to }?.let { "hook" to "Move hook first" }))
+    val allowed = editorialChoices(moment, trim, initial.nativeTemplate != null)
+    val choices = listOf("none" to "Original", "cut" to "Cut middle", "hook" to "Move hook first").filter { it.first in allowed }
     var editChoice by remember { mutableStateOf(initialEditChoice.takeIf { old -> choices.any { it.first == old } } ?: "none") }
     AlertDialog(onDismissRequest = onClose, title = { Text("Quick Edit · ${moment.title.take(35).ifBlank { "Moment" }}") },
         text = { Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text("Score ${moment.score} · ${"%.1f".format(moment.end - moment.start)}s", style = ConcatType.label)
-            ClipCompositionPreview(value, source, moment.title, moment.text, offset, true)
+            TextButton(onClick = { showPreview = !showPreview }) { Text(if (showPreview) "Hide style sample" else "Show optional style sample") }
+            if (showPreview) ClipCompositionPreview(value, source, moment.title, moment.text, offset, true)
+            if (initial.nativeTemplate == null) TextButton(onClick = {
+                value = value.withQuickStyle(plainClipOptions()); editChoice = "none"
+            }) { Text("Remove per-moment decorations") }
             ClipOptionChoices("Editing tools", if (initial.nativeTemplate != null) listOf("caption" to "Caption", "audio" to "Audio") else listOf("hook" to "Hook", "caption" to "Caption", "layout" to "Layout", "audio" to "Audio"), tab) { tab = it }
             when (tab) {
                 "hook" -> {
@@ -123,9 +125,11 @@ internal fun QuickMomentDialog(moment: MomentCandidate, initial: BatchOptions, s
                 }
                 "caption" -> {
                     OptionToggle("Captions", value.captions, true) { value = value.copy(captions = it) }
-                    ClipOptionChoices("Style", listOf("classic","highlight","karaoke","pop","flash","box","subtle","citrus","electric","editorial","paper").map { "concat.$it" to it }, value.style) { value = value.copy(style = it) }
-                    ClipOptionChoices("Position", listOf("top","middle","bottom").map { it to it }, value.placement) { value = value.copy(placement = it) }
-                    ClipOptionChoices("Words", listOf("style" to "Default","short" to "Short","twoLines" to "Two lines","oneWord" to "One word"), value.captionLayout) { value = value.copy(captionLayout = it) }
+                    if (value.captions) {
+                        ClipOptionChoices("Style", listOf("classic","highlight","karaoke","pop","flash","box","subtle","citrus","electric","editorial","paper").map { "concat.$it" to it }, value.style) { value = value.copy(style = it) }
+                        ClipOptionChoices("Position", listOf("top","middle","bottom").map { it to it }, value.placement) { value = value.copy(placement = it) }
+                        ClipOptionChoices("Words", listOf("style" to "Default","short" to "Short","twoLines" to "Two lines","oneWord" to "One word"), value.captionLayout) { value = value.copy(captionLayout = it) }
+                    }
                 }
                 "layout" -> {
                     if (initial.podcast == null) ClipOptionChoices("Framing", listOf("fit" to "Fit", "cover" to "Fill", "face" to "Face", "dominant" to "Active speaker"), value.reframe) { value = value.copy(reframe = it) }

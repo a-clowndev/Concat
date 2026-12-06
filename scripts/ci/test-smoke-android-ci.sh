@@ -19,6 +19,10 @@ mkdir -p "$2"
     echo "smoke: persistent queue MP4 publication and revision-aware re-export passed"
     echo "smoke: native project archive restore and media relink passed"
     [[ ${DROP_PREVIEW:-0} == 1 ]] || echo "smoke: transient native style preview preserves original project history"
+    [[ ${DROP_P0:-0} == 1 ]] || echo "smoke: P0 review and native separate output survive original timeline deletion and close"
+    [[ ${DROP_P2:-0} == 1 ]] || echo "smoke: P2 plain native Advanced Edit handoff preserves source format without captions or overlays"
+    [[ ${DROP_P3:-0} == 1 ]] || echo "smoke: headless AI Clip batch, saved word correction, native keyframes and durable receipt passed"
+    [[ ${DROP_P4:-0} == 1 ]] || echo "smoke: native multi-slot layout, exact source bindings, two-camera split and reopen passed"
     if [[ ${6:-} == --speech ]]; then
         echo "smoke: real multilingual Whisper model download, Indonesian ASR, ranking and queue export passed"
         [[ ${DROP_MUX:-0} == 1 ]] || echo "smoke: Android H264/AAC split-track mux and sample preservation passed"
@@ -36,6 +40,11 @@ for api in 30 35; do
         grep -Fq -- "--speech $RUNNER_TEMP/smoke-asr.mp4" calls.log
     else
         ! grep -Fq -- "--speech" calls.log
+    fi
+done
+for marker in DROP_P0 DROP_P2 DROP_P3 DROP_P4; do
+    if env "$marker=1" bash smoke-android-ci.sh 30 fake.apk; then
+        echo "missing $marker marker was accepted" >&2; exit 1
     fi
 done
 if DROP_PREVIEW=1 bash smoke-android-ci.sh 30 fake.apk; then
