@@ -84,6 +84,11 @@ internal suspend fun renderAiClipNativePreview(
                     ?: error("No preview video clip.")
                 val length = clip.duration
                 val at = minOf(.65,length*.5)
+                if (options.background != "none") {
+                    val background = JSONObject().put("kind", options.background)
+                    if (options.background == "color") background.put("color", options.backgroundColor) else background.put("amount", 0.5)
+                    api.apply(project, Commands.setTimelineBackground(view.timelineId, background))
+                }
                 val words = caption.ifBlank { "This is your caption" }.trim().split(Regex("\\s+"))
                     .filter { it.isNotEmpty() }.take(8)
                 // Only this private sample uses illustrative times, never real ASR

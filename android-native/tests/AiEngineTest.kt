@@ -134,6 +134,16 @@ fun main(): Unit = runBlocking {
     check(m.size == 1 && m[0].a == 5.0 && m[0].b == 35.8 && m[0].teks.startsWith("word5") && m[0].teks.endsWith("word35"))
     rejected { AiEngine.parseMoments("not json",timeline,0,timeline.size,30.0) }
     pass("grounded AI moment indices and duration/score bounds")
+    val strategy = MomentStrategy.preset("viral").copy(name = "Indonesia", minScore = 80, maxSeconds = 45, language = "id")
+    val snapshot = AiPlan(customPrompt = "Focus on grounded claims", strategy = strategy)
+    check(AiPlan.fromJson(snapshot.json().toString()) == snapshot)
+    check(AiPlan.fromJson("{}") == AiPlan())
+    val richMoments = """{"moments":[{"start_word":5,"end_word":35,"score":91,"title":"one two three four five six seven","post_caption":"Useful","hashtags":["#one","dua","bad tag"],"cut_middle":{"start_word":10,"end_word":13},"hook_reorder":{"start_word":36,"end_word":38}}]}"""
+    val ranked = AiEngine.parseMoments(richMoments,timeline,0,timeline.size,30.0,strategy).single()
+    check(ranked.judul == "one two three four five six" && ranked.postCaption == "Useful" && ranked.hashtags == "#one #dua")
+    check("Cut middle" in ranked.editAdvice && "Move hook" !in ranked.editAdvice && ranked.cutMiddle == (10.0 to 13.8) && ranked.hookReorder == null)
+    check(AiEngine.parseMoments(richMoments,timeline,0,timeline.size,30.0,strategy.copy(minScore = 95)).isEmpty())
+    pass("custom strategy snapshot and transcript-grounded editorial suggestions")
     val dir = Files.createTempDirectory("klip-tests").toFile()
     val pcm = dir.resolve("audio.f32")
     pcm.writeBytes(ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).putFloat(0f).putFloat(1f).putFloat(-1f).putFloat(.5f).array())
@@ -377,8 +387,8 @@ fun main(): Unit = runBlocking {
         check(momentPause is AiQuotaPaused && received.count{it=="/v1/chat/completions"}==chatBefore+1)
         pass("installed request gate enforces daily limit for real ASR, alternate endpoint, resume, and moment requests")
     } finally { server.stop(0); pool.shutdownNow(); dir.deleteRecursively() }
-    check(tests == 23)
-    println("$tests/23 tests passed")
+    check(tests == 24)
+    println("$tests/24 tests passed")
     // Executor has idle worker threads; terminate standalone harness deterministically.
     kotlin.system.exitProcess(0)
 }

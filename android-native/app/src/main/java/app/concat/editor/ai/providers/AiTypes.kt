@@ -8,7 +8,7 @@ import java.nio.file.StandardCopyOption
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class Momen(val a: Double, val b: Double, val skor: Int, val teks: String, val judul: String, val hook: List<String>, val alasan: String = "")
+data class Momen(val a: Double, val b: Double, val skor: Int, val teks: String, val judul: String, val hook: List<String>, val alasan: String = "", val postCaption: String = "", val hashtags: String = "", val editAdvice: String = "", val opening: String = "", val closing: String = "", val cutMiddle: Pair<Double, Double>? = null, val hookReorder: Pair<Double, Double>? = null)
 
 private val HOOK = Regex("^(rahasia|ternyata|kenapa|mengapa|gimana|bagaimana|cara|jangan|penting|gratis|pertama|intinya|tips|salah|wajib|harus|bayangkan|sebenarnya|fakta|stop|bahaya|jarang|semua orang|kebanyakan|kunci|terbukti|nggak nyangka|gak nyangka|serius|asli|parah|gila)", RegexOption.IGNORE_CASE)
 

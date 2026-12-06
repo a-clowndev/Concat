@@ -36,5 +36,8 @@ fun main() {
     check(captionWindow(listOf(SpeechLine(0.0, 2.0, "partial")), 1.0, 2.0).isEmpty())
     check(captionWindow(listOf(SpeechLine(2.0, 3.0, "whole")), 1.0, 3.0).single() == SpeechLine(1.0, 2.0, "whole"))
     check(captionWindow(listOf(SpeechLine(2.0, 2.0, "point")), 1.0, 3.0).isEmpty())
+    val weighted = findMoments(longSpeech, 120.0, 45.0, 2, 30, 60, 1, listOf(25,20,15,15,10,10,5))
+    check(weighted.isNotEmpty() && weighted.all { it.end - it.start in 30.0..60.0 })
+    check(findMoments(longSpeech, 120.0, 45.0, 2, 30, 60, 99, listOf(25,20,15,15,10,10,5)).isEmpty())
     println("Moment finder and caption window: 16 checks passed")
 }

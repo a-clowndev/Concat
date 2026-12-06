@@ -68,7 +68,7 @@ internal fun ClipOptionChoices(label: String, values: List<Pair<String, String>>
 }
 
 @Composable
-private fun OptionToggle(label: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
+internal fun OptionToggle(label: String, checked: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Checkbox(checked, change, enabled = enabled)
         Text(label, color = ConcatColors.fg)
@@ -113,7 +113,9 @@ internal fun ClipRenderOptions(options: BatchOptions, enabled: Boolean, change: 
                 TextButton(onClick = { stockSetup = false }) { Text(stringResource(R.string.phoneAiClip_cancel)) }
             })
     }
+    ClipTemplateControls(options, enabled, change)
     ClipCompositionPreview(options, previewSource, previewTitle, previewCaption, previewOffset, enabled)
+    BackgroundAndAudioOptions(options, enabled, change)
     ClipOptionChoices(stringResource(R.string.phoneAiClip_canvas), listOf("portrait" to "9:16", "landscape" to "16:9", "square" to "1:1", "source" to stringResource(R.string.phoneAiClip_original)), options.aspect, enabled) { change(options.copy(aspect = it)) }
     ClipOptionChoices(stringResource(R.string.phoneAiClip_reframe), listOf("fit" to stringResource(R.string.phoneAiClip_fullFrame), "cover" to stringResource(R.string.phoneAiClip_centerFill), "face" to stringResource(R.string.phoneAiClip_followFace), "dominant" to stringResource(R.string.phoneAiClip_activeSpeaker)), options.reframe, enabled) { change(options.copy(reframe = it)) }
     OptionToggle(stringResource(R.string.phoneAiClip_transcriptCaptions), options.captions, enabled) { change(options.copy(captions = it)) }
@@ -160,7 +162,7 @@ internal fun ClipRenderOptions(options: BatchOptions, enabled: Boolean, change: 
 
 /** A composition estimate over a real media frame, not a substitute for native render. */
 @Composable
-private fun ClipCompositionPreview(options: BatchOptions, source: String?, title: String, caption: String, offset: Double, enabled: Boolean) {
+internal fun ClipCompositionPreview(options: BatchOptions, source: String?, title: String, caption: String, offset: Double, enabled: Boolean) {
     val context = LocalContext.current
     val app = context.applicationContext.concat
     var request by remember(source, offset, options, title, caption) { mutableIntStateOf(0) }
@@ -260,7 +262,7 @@ internal fun MomentCorrectionDialog(moment: MomentCandidate, actual: MomentCandi
     onSeek: (Double) -> Unit, onPlay: () -> Unit, onClose: () -> Unit, onSave: (MomentDraft) -> Unit) {
     var title by remember(moment.id) { mutableStateOf(saved?.title ?: moment.title) }
     var corrections by remember(moment.id) { mutableStateOf(saved?.corrections.orEmpty()) }
-    val draft = MomentDraft(title, corrections)
+    val draft = MomentDraft(title, corrections, saved?.renderOverride, saved?.editChoice ?: "none")
     val items = remember(lines, actual, draft) { captionEditItems(lines, actual.start, actual.end, draft) }
     var picked by remember { mutableStateOf<CaptionEditKey?>(null) }
     var text by remember { mutableStateOf("") }
@@ -290,6 +292,6 @@ internal fun MomentCorrectionDialog(moment: MomentCandidate, actual: MomentCandi
                 }
             }
         }
-    }, confirmButton = { TextButton(onClick = { onSave(MomentDraft(title, picked?.let { corrections + (it to text) } ?: corrections)) }) { Text(stringResource(R.string.phoneAiClip_save)) } },
+    }, confirmButton = { TextButton(onClick = { onSave(MomentDraft(title, picked?.let { corrections + (it to text) } ?: corrections, saved?.renderOverride, saved?.editChoice ?: "none")) }) { Text(stringResource(R.string.phoneAiClip_save)) } },
         dismissButton = { TextButton(onClick = onClose) { Text(stringResource(R.string.phoneAiClip_cancel)) } })
 }

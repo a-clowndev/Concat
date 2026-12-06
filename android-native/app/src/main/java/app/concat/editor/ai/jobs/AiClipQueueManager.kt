@@ -66,7 +66,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
     }
 
     /** SAF's persistent grant lets a job continue after the user leaves the screen/restarts. */
-    fun galleryInputs(uris: List<Uri>): List<ClipJobInput> = uris.distinct().take(20).map { uri ->
+    fun galleryInputs(uris: List<Uri>): List<ClipJobInput> = uris.distinct().also { require(it.size <= 20) { "Choose at most 20 videos." } }.map { uri ->
         require(uri.scheme == "content") { "Use the Android document picker." }
         app.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         val name = runCatching {
@@ -80,11 +80,9 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
     fun linkInput(value: String, authorized: Boolean): ClipJobInput {
         require(authorized) { "Confirm you have permission to download this video." }
         val uri = DirectMediaDownload.validate(value)
-        if (YoutubeMediaLink.isSupported(value)) {
-            require(authorized) { "Confirm you have permission to download this video." }
-            YoutubeMediaLink.canonical(value)
-        }
-        return ClipJobInput(ClipInputKind.LINK, uri.toString(), if (YoutubeMediaLink.isSupported(value)) YoutubeMediaLink.providerName(value) + " video" else
+        val webVideo = YoutubeMediaLink.isSupported(value)
+        val canonical = if (webVideo) YoutubeMediaLink.canonical(value) else uri.toString()
+        return ClipJobInput(ClipInputKind.LINK, canonical, if (webVideo) YoutubeMediaLink.providerName(value) + " video" else
             uri.path.orEmpty().substringAfterLast('/').take(100).ifBlank { "Linked video" }, authorized)
     }
 
@@ -95,9 +93,9 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
         }
     }
 
-    fun submit(inputs: List<ClipJobInput>, config: ClipJobConfig, startImmediately: Boolean = true): Boolean {
+    fun submit(inputs: List<ClipJobInput>, config: ClipJobConfig, startImmediately: Boolean = true, overrides: Map<String, ClipSourceOverride> = emptyMap()): Boolean {
         return try {
-            requireNotNull(repository) { "The saved queue is unavailable." }.add(inputs.map { input -> ClipQueueJob(input, config) })
+            requireNotNull(repository) { "The saved queue is unavailable." }.add(snapshotClipJobs(inputs, config, overrides))
             describeActive()
             if (startImmediately) start()
             true

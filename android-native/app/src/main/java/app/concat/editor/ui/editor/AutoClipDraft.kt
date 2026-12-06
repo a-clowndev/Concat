@@ -11,6 +11,7 @@ internal fun BatchOptions.write(p: Properties, key: String) {
     put("reframe", reframe); put("resolution", resolution); put("fps", fps); put("quality", quality)
     put("keywordHighlight", keywordHighlight); put("autoEmoji", autoEmoji); put("hookZoom", hookZoom)
     put("autoBroll", autoBroll); put("brollTransition", brollTransition); put("captionLayout", captionLayout); put("stockBroll", stockBroll)
+    put("background", background); put("backgroundColor", backgroundColor); put("sourceVolume", sourceVolume)
     put("assets", brollPaths.size)
     brollPaths.forEachIndexed { i, path -> put("asset.$i", path) }
 }
@@ -23,15 +24,16 @@ internal fun readBatchOptions(p: Properties, key: String): BatchOptions {
         v("aspect", "portrait"), v("reframe", "fit"), n("resolution"), n("fps"), v("quality"),
         b("keywordHighlight", true), b("autoEmoji"), b("hookZoom"),
         List(n("assets").also { require(it in 0..10) }) { v("asset.$it").also { path -> require(path.isNotBlank()) } },
-        b("autoBroll"), b("brollTransition"), v("captionLayout", "style"), b("stockBroll"))
+        b("autoBroll"), b("brollTransition"), v("captionLayout", "style"), b("stockBroll"),
+        v("background", "none"), v("backgroundColor", "#101114"), n("sourceVolume", 100))
 }
 
 /** Correct a source word or segment within its original timing bounds. */
 internal data class CaptionEditKey(val line: Int, val word: Int) {
     init { require(line >= 0 && word >= -1) }
 }
-internal data class MomentDraft(val title: String? = null, val corrections: Map<CaptionEditKey, String> = emptyMap()) {
-    init { require(title == null || title.length <= 100); require(corrections.size <= 20000 && corrections.values.all { it.length <= 200 }) }
+internal data class MomentDraft(val title: String? = null, val corrections: Map<CaptionEditKey, String> = emptyMap(), val renderOverride: BatchOptions? = null, val editChoice: String = "none") {
+    init { require(editChoice in setOf("none", "cut", "hook")); require(title == null || title.length <= 100); require(corrections.size <= 20000 && corrections.values.all { it.length <= 200 }) }
 }
 internal data class CaptionEditItem(val key: CaptionEditKey, val start: Double, val end: Double, val text: String)
 internal fun captionEditItems(lines: List<SpeechLine>, from: Double, to: Double, draft: MomentDraft?): List<CaptionEditItem> =
@@ -82,7 +84,54 @@ internal fun outputFingerprint(options: BatchOptions, candidate: MomentCandidate
         draft?.corrections.orEmpty().entries.sortedWith(compareBy({ it.key.line }, { it.key.word })).flatMap {
             listOf(it.key.line.toString(), it.key.word.toString(), it.value)
         }
+    val fingerprintParts = if (draft?.editChoice == null || draft.editChoice == "none") parts else parts + listOf(draft.editChoice, candidate.cutMiddle.toString(), candidate.hookReorder.toString())
     return java.security.MessageDigest.getInstance("SHA-256")
-        .digest(parts.joinToString("") { "${it.length}:$it" }.toByteArray(Charsets.UTF_8))
+        .digest(fingerprintParts.joinToString("") { "${it.length}:$it" }.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it.toInt() and 255) }
+}
+
+/** Per-clip Quick Edit overrides only visual/audio styling. Export settings,
+ * asset references and stock consent remain batch-owned. */
+internal fun BatchOptions.withQuickStyle(styleOptions: BatchOptions?): BatchOptions = styleOptions?.let {
+    copy(captions = it.captions, style = it.style, placement = it.placement, title = it.title,
+        watermark = it.watermark, zoom = it.zoom, progress = it.progress, emoji = it.emoji,
+        fade = it.fade, reframe = it.reframe, keywordHighlight = it.keywordHighlight,
+        autoEmoji = it.autoEmoji, hookZoom = it.hookZoom, captionLayout = it.captionLayout,
+        background = it.background, backgroundColor = it.backgroundColor, sourceVolume = it.sourceVolume)
+} ?: this
+
+/** Reusable render recipes are data, not a second timeline or renderer.
+ * No file path, key, or opt-in network consent is persisted in a recipe. */
+internal fun BatchOptions.forTemplate(): BatchOptions = copy(broll = "", brollPaths = emptyList(), stockBroll = false)
+internal fun BatchOptions.applyTemplate(template: BatchOptions): BatchOptions =
+    template.forTemplate().copy(broll = broll, brollPaths = brollPaths, stockBroll = stockBroll, export = export)
+
+
+/** All ranges are absolute source times, snapped to the same frame grid as the
+ * original window. Explicitly reject edits made invalid by later trimming. */
+internal fun editorialSlices(range: PlannedMoment, sourceOffset: Double, fps: Double,
+    candidate: MomentCandidate, choice: String): List<Pair<Double, Double>> {
+    if (choice == "none") return listOf(range.sourceStart to range.duration)
+    val suggestion = when (choice) { "cut" -> candidate.cutMiddle; "hook" -> candidate.hookReorder; else -> null }
+        ?: error("This editorial suggestion is no longer available. Reset Quick Edit.")
+    val start = range.sourceStart
+    val end = start + range.duration
+    val a = kotlin.math.round((suggestion.first + sourceOffset) * fps) / fps
+    val b = kotlin.math.round((suggestion.second + sourceOffset) * fps) / fps
+    require(a >= start + 0.99 / fps && b >= a + 0.99 / fps && b <= end + 0.001) {
+        "The suggested edit is outside this trim. Adjust trim or clear the suggestion."
+    }
+    if (choice == "cut") require(b <= end - 0.99 / fps) { "The middle cut must leave footage on both sides." }
+    val segments = if (choice == "cut") listOf(start to a, b to end) else listOf(a to b, start to a, b to end)
+    return segments.filter { it.second - it.first >= 0.99 / fps }.map { it.first to (it.second - it.first) }
+}
+
+internal fun editorialCaptionWindow(lines: List<SpeechLine>, slices: List<Pair<Double, Double>>, offset: Double): List<SpeechLine> {
+    var cursor = 0.0
+    return slices.flatMap { (start, length) ->
+        captionWindow(lines, (start - offset).coerceAtLeast(0.0), length).map { line ->
+            line.copy(start = line.start + cursor, end = line.end + cursor,
+                words = line.words.map { it.copy(start = it.start + cursor, end = it.end + cursor) })
+        }.also { cursor += length }
+    }
 }

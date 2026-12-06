@@ -24,11 +24,15 @@ internal fun captionWindow(lines: List<SpeechLine>, from: Double, duration: Doub
         }
     }
 }
-internal data class MomentCandidate(val start: Double, val end: Double, val text: String, val score: Int, val title: String = "", val reason: String = "")
+internal data class MomentCandidate(val start: Double, val end: Double, val text: String, val score: Int, val title: String = "", val reason: String = "", val postCaption: String = "", val hashtags: String = "", val editAdvice: String = "", val opening: String = "", val closing: String = "", val cutMiddle: Pair<Double, Double>? = null, val hookReorder: Pair<Double, Double>? = null)
 
 /** Local ranking adapted from Klip Multi AI. Boundaries are actual ASR segment times, never fabricated word times. */
-internal fun findMoments(lines: List<SpeechLine>, duration: Double, target: Double = 45.0, limit: Int = 5): List<MomentCandidate> {
+internal fun findMoments(lines: List<SpeechLine>, duration: Double, target: Double = 45.0, limit: Int = 5, minSeconds: Int = 0, maxSeconds: Int = 0, minScore: Int = 0, weights: List<Int>? = null): List<MomentCandidate> {
     require(duration.isFinite() && duration > 0 && target in 10.0..90.0 && limit in 1..6)
+    val minimum = if (minSeconds > 0) minSeconds.toDouble() else target * .6
+    val maximum = if (maxSeconds > 0) maxSeconds.toDouble() else minOf(90.0, target * 1.2)
+    require(minimum <= target && target <= maximum && minScore in 0..99)
+    require(weights == null || weights.size == 7 && weights.all { it in 0..100 } && weights.take(6).sum() > 0)
     val valid = lines.filter { it.text.isNotBlank() }
     // Native VAD can collapse a segment to a single source instant. Its
     // words still contribute to surrounding candidates with a real span.
@@ -53,26 +57,36 @@ internal fun findMoments(lines: List<SpeechLine>, duration: Double, target: Doub
         for (j in i until valid.size) {
             val end = minOf(valid[j].end, duration)
             val span = end - valid[i].start
-            if (span > minOf(90.0, target * 1.2)) break
+            if (span > maximum) break
             words += valid[j].text.trim().split(Regex("\\s+")).size
             hooks += hook.findAll(valid[j].text).count()
             if (valid[j].text.trimEnd().endsWith('?')) questions++
-            if (span < target * 0.6) continue
-            val score = (words / span * 14 + hooks * 7 + questions * 5 + (if (opening) 14 else 0) - abs(span - target) / target * 10).toInt()
+            if (span < minimum) continue
+            val score = if (weights == null) (words / span * 14 + hooks * 7 + questions * 5 + (if (opening) 14 else 0) - abs(span - target) / target * 10).toInt()
+            else {
+                // Text-derived proxies only; no claim to measure viewer retention or AV quality.
+                val components = listOf(if (opening) 95.0 else minOf(70.0, hooks * 20.0),
+                    (100 - abs(span - target) / target * 100).coerceIn(0.0,100.0),
+                    (words / span * 18).coerceIn(0.0,100.0), minOf(100.0, hooks * 16.0 + 20),
+                    minOf(100.0, questions * 35.0 + 20), if (j > i) 75.0 else 40.0)
+                (components.zip(weights.take(6)).sumOf { (v,w) -> v*w } / weights.take(6).sum()).toInt().coerceIn(1,99)
+            }
             val text = valid.subList(i, j + 1).joinToString(" ") { it.text }
             val title = text.trim().split(Regex("\\s+"), limit = 9).take(8).joinToString(" ")
             val reason = "$hooks hook cues · $questions questions · " +
                 "${(words / span * 60).toInt()} words/min · ${span.toInt()}s"
-            ranked += MomentCandidate(valid[i].start, end, text, score, title, reason)
+            ranked += MomentCandidate(valid[i].start, end, text, score, title, reason,
+                opening = valid[i].text.take(240), closing = valid[j].text.take(240))
         }
     }
     val chosen = mutableListOf<MomentCandidate>()
     for (candidate in ranked.sortedWith(compareByDescending<MomentCandidate> { it.score }.thenBy { it.start })) {
-        if (chosen.all { candidate.end <= it.start || candidate.start >= it.end }) chosen += candidate
+        if ((weights == null || candidate.score >= minScore) && chosen.all { candidate.end <= it.start || candidate.start >= it.end }) chosen += candidate
         if (chosen.size == limit) break
     }
     if (chosen.isEmpty()) return emptyList()
+    if (weights != null) return chosen
     val low = chosen.last().score
     val high = chosen.first().score
-    return chosen.map { it.copy(score = if (high == low) 60 else (60 + 39.0 * (it.score - low) / (high - low)).toInt().coerceIn(60, 99)) }
+    return chosen.map { it.copy(score = if (high == low) 60 else (60 + 39.0 * (it.score - low) / (high - low)).toInt().coerceIn(60, 99)) }.filter { it.score >= minScore }
 }

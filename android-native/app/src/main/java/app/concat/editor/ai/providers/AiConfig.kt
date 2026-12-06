@@ -80,15 +80,69 @@ internal fun isPrivateAiHost(host: String): Boolean {
     return p[0] == 127 || p[0] == 10 || p[0] == 192 && p[1] == 168 ||
         p[0] == 172 && p[1] in 16..31 || p[0] == 100 && p[1] in 64..127
 }
-data class AiPlan(val remote: Boolean = false, val fallbackLocal: Boolean = false, val routes: List<AiRoute> = emptyList(), val customPrompt: String = "") {
-    fun json() = JSONObject().put("remote", remote).put("fallbackLocal", fallbackLocal).put("routes", JSONArray().apply { routes.forEach { put(it.json()) } }).put("customPrompt", customPrompt)
+/** Versioned editorial policy, copied into every immutable job plan. Zero duration
+ * bounds retain legacy target tolerance. Scoring is an estimate, not a viral forecast. */
+data class MomentStrategy(
+    val name: String = "Balanced", val preset: String = "balanced", val version: Int = 1,
+    val minSeconds: Int = 0, val maxSeconds: Int = 0, val minScore: Int = 0,
+    val weights: List<Int> = listOf(25, 20, 15, 15, 10, 10, 5),
+    val audience: String = "", val niche: String = "", val style: String = "",
+    val platform: String = "", val skip: String = "", val language: String = "",
+    val editSuggestions: Boolean = true,
+) {
+    init {
+        require(name.isNotBlank() && name.length <= 80 && preset in PRESETS.keys && version in 1..1000000)
+        require(minSeconds in 0..90 && maxSeconds in 0..90 && (maxSeconds == 0 || minSeconds <= maxSeconds))
+        require(minScore in 0..99 && weights.size == 7 && weights.all { it in 0..100 } && weights.take(6).sum() > 0)
+        require(listOf(audience, niche, style, platform, skip, language).all { it.length <= 300 })
+    }
+    val active get() = this != MomentStrategy()
+    fun json() = JSONObject().put("name", name).put("preset", preset).put("version", version)
+        .put("minSeconds", minSeconds).put("maxSeconds", maxSeconds).put("minScore", minScore)
+        .put("weights", JSONArray(weights)).put("audience", audience).put("niche", niche)
+        .put("style", style).put("platform", platform).put("skip", skip).put("language", language)
+        .put("editSuggestions", editSuggestions)
+    fun editorial(): String = """Strategy: $name (v$version); ${PRESETS.getValue(preset)}.
+Audience: $audience; niche: $niche; style: $style; platform: $platform; language: $language.
+Skip preferences: $skip. Score with relative weights: hook ${weights[0]}, retention ${weights[1]}, topic ${weights[2]}, emotion ${weights[3]}, interaction ${weights[4]}, standalone context ${weights[5]}, AV evidence ${weights[6]}. If evidence is unavailable, exclude that component and renormalize; never invent AV measurements. Minimum score $minScore.
+Use a standalone opening, coherent content and payoff. Avoid slow introductions, sponsor segments and dependent context. Suggest a title of at most six words, a post caption and exactly three relevant hashtags. Keep actual speech unchanged. ${if (editSuggestions) "Provide actionable pacing, zoom, sound and B-roll recommendations. Optional cut_middle and hook_reorder must be indexed inside the selected interval." else "Do not propose editing cuts or hook reordering."}"""
+    companion object {
+        val PRESETS = linkedMapOf(
+            "balanced" to "Balanced editorial ranking",
+            "viral" to "Viral Retention: strong hook in first 3 seconds, curiosity/conflict, standalone micro-story, payoff and hard-cut end",
+            "comedy" to "Comedy: setup, escalation, punchline, reaction; do not detach the setup",
+            "education" to "Education: a clear problem, useful explanation or actionable takeaway",
+            "story" to "Storytelling: context, tension, reveal, resolution",
+            "debate" to "Debate: clear claim, contrasting viewpoint, evidence, conclusion",
+            "custom" to "Follow the user's editorial prompt within the grounded result schema")
+        fun preset(id: String): MomentStrategy = MomentStrategy(name = when (id) {
+            "viral" -> "Viral Retention"; "comedy" -> "Comedy"; "education" -> "Education"
+            "story" -> "Storytelling"; "debate" -> "Debate"; "custom" -> "Custom"; else -> "Balanced"
+        }, preset = id, minSeconds = if (id == "viral") 30 else 0, maxSeconds = if (id == "viral") 90 else 0)
+        fun fromJson(o: JSONObject?): MomentStrategy {
+            if (o == null) return MomentStrategy()
+            val weights = o.optJSONArray("weights")?.let { a -> List(a.length()) { a.getInt(it) } }
+                ?: MomentStrategy().weights
+            return MomentStrategy(o.optString("name", "Balanced"), o.optString("preset", "balanced"),
+                o.optInt("version", 1), o.optInt("minSeconds"), o.optInt("maxSeconds"), o.optInt("minScore"), weights,
+                o.optString("audience"), o.optString("niche"), o.optString("style"), o.optString("platform"),
+                o.optString("skip"), o.optString("language"), o.optBoolean("editSuggestions", true))
+        }
+    }
+}
+
+data class AiPlan(val remote: Boolean = false, val fallbackLocal: Boolean = false, val routes: List<AiRoute> = emptyList(), val customPrompt: String = "",
+    val strategy: MomentStrategy = MomentStrategy()) {
+    fun json() = JSONObject().put("remote", remote).put("fallbackLocal", fallbackLocal)
+        .put("routes", JSONArray().apply { routes.forEach { put(it.json()) } }).put("customPrompt", customPrompt)
+        .apply { if (strategy.active) put("strategy", strategy.json()) }
     companion object {
         fun fromJson(value: String?): AiPlan {
             if (value == null) return AiPlan()
             val o = JSONObject(value)
             val a = o.optJSONArray("routes") ?: JSONArray()
-            return AiPlan(o.optBoolean("remote"), o.optBoolean("fallbackLocal"), (0 until a.length()).map { AiRoute.fromJson(a.getJSONObject(it)) }, o.optString("customPrompt").take(2000))
+            return AiPlan(o.optBoolean("remote"), o.optBoolean("fallbackLocal"), (0 until a.length()).map { AiRoute.fromJson(a.getJSONObject(it)) },
+                o.optString("customPrompt").take(2000), MomentStrategy.fromJson(o.optJSONObject("strategy")))
         }
     }
 }
-

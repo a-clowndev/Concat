@@ -112,6 +112,8 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
     var link by rememberSaveable { mutableStateOf("") }
     var permission by rememberSaveable { mutableStateOf(false) }
     var inputs by rememberSaveable(stateSaver = inputSaver) { mutableStateOf(emptyList<ClipJobInput>()) }
+    var overrides by remember { mutableStateOf(emptyMap<String, ClipSourceOverride>()) }
+    var overrideInput by remember { mutableStateOf<ClipJobInput?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var loadingAssets by remember { mutableStateOf(false) }
     var stock by remember { mutableStateOf(false) }
@@ -199,7 +201,7 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
     }
     fun discardDraft() {
         queue.releaseUnusedInputs(inputs)
-        setup = false; inputs = emptyList(); options = defaultOptions()
+        setup = false; inputs = emptyList(); overrides = emptyMap(); options = defaultOptions()
         language = defaultLanguage(); model = defaults.getString("model", null)
         target = defaults.getInt("target", 45).coerceIn(15,90).toDouble()
         automatic = defaults.getBoolean("automatic", false); count = defaults.getInt("count",3).coerceIn(1,6)
@@ -208,7 +210,7 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) runCatching { queue.galleryInputs(uris) }.onSuccess {
             queue.releaseUnusedInputs(inputs.filter { old -> it.none { new -> old.value == new.value } })
-            inputs = it; setup = true; resultTab = false
+            inputs = it; overrides = emptyMap(); setup = true; resultTab = false
         }.onFailure { error = "Could not retain access to selected videos. Choose files from Android's document picker." }
     }
     val broll = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
@@ -293,6 +295,12 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
                 confirmButton = { TextButton(onClick = { notificationJob = null }) { Text(stringResource(R.string.phoneAiClip_ok)) } })
         }
     }
+    overrideInput?.let { input ->
+        SourceOverrideDialog(input, overrides[input.value], target, count, automatic, moment, options,
+            onSave = { overrides = overrides + (input.value to it); overrideInput = null },
+            onReset = { overrides = overrides - input.value; overrideInput = null },
+            onClose = { overrideInput = null })
+    }
     if (confirmDiscard) AlertDialog(onDismissRequest = { confirmDiscard = false },
         title = { Text(stringResource(R.string.phoneAiClip_discardClipSetup)) }, text = { Text(stringResource(R.string.phoneAiClip_queuedJobsProjectsAndExports)) },
         confirmButton = { TextButton(onClick = { confirmDiscard = false; discardDraft() }) { Text(stringResource(R.string.phoneAiClip_discard)) } },
@@ -338,8 +346,8 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
                 Checkbox(permission, { permission = it }); Text(stringResource(R.string.phoneAiClip_iHavePermissionToDownload))
             }
         } }, confirmButton = { TextButton(enabled = permission && link.isNotBlank(), onClick = {
-            runCatching { link.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.distinct().take(20).map { queue.linkInput(it, permission) }.toList() }
-                .onSuccess { inputs = it; showLink = false; setup = true; resultTab = false }
+            runCatching { link.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.distinct().map { queue.linkInput(it, permission) }.distinctBy { it.value }.toList().also { require(it.size in 1..20) { "Choose 1–20 distinct videos." } } }
+                .onSuccess { queue.releaseUnusedInputs(inputs); inputs = it; overrides = emptyMap(); showLink = false; setup = true; resultTab = false }
                 .onFailure { error = it.message ?: "Invalid link" }
         }) { Text(stringResource(R.string.phoneAiClip_configure)) } }, dismissButton = { TextButton(onClick = { showLink = false }) { Text(stringResource(R.string.phoneAiClip_cancel)) } })
     confirmRemove?.let { job -> AlertDialog(onDismissRequest = { confirmRemove = null }, title = { Text(stringResource(R.string.phoneAiClip_removeJobRecord)) },
@@ -364,10 +372,17 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
             LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 item {
                     Text("Sources · " + inputs.size, style = ConcatType.heading)
-                    inputs.forEach { Text(it.name, color = ConcatColors.fgMuted) }
+                    inputs.forEach { input ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(input.name + if (input.value in overrides) " · Custom" else "", color = ConcatColors.fgMuted, modifier = Modifier.weight(1f))
+                            TextButton(onClick = { overrideInput = input }) { Text("Customize") }
+                        }
+                    }
                     Text(stringResource(R.string.aiClipQueue_source_first_hour), color = ConcatColors.fgMuted)
                     PlanPicker(stringResource(R.string.phoneAiClip_speechProvider), defaultT, transcript, true) { transcript = it; if (it.remote && language !in listOf(null, "id", "en")) language = null }
-                    PlanPicker(stringResource(R.string.phoneAiClip_rankingProvider), defaultM, moment, true) { moment = it }
+                    PlanPicker(stringResource(R.string.phoneAiClip_rankingProvider), defaultM, moment, true) { moment = it.copy(customPrompt = moment.customPrompt, strategy = moment.strategy) }
+                    MomentStrategyControls(moment, true) { moment = it }
+                    if (!moment.strategy.acceptsTarget(target)) Text("Choose a duration within the strategy bounds.", color = ConcatColors.warn)
                     SpeechLanguagePicker(if (transcript.remote) CAPTION_LANGUAGES.take(3) else CAPTION_LANGUAGES, language) { language = it }
                     if (requireLocal) {
                         Text(stringResource(R.string.phoneAiClip_whisperSpeechModel), style = ConcatType.heading)
@@ -386,10 +401,10 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
                         }
                     }
                     ClipOptionChoices(stringResource(R.string.phoneAiClip_workflow), listOf("review" to stringResource(R.string.phoneAiClip_manualReview), "auto" to stringResource(R.string.phoneAiClip_automaticExport)), if (automatic) "auto" else "review") {
-                        automatic = it == "auto"; if (automatic && count !in setOf(1,3,6)) count = 3
+                        automatic = it == "auto"
                     }
                     ClipOptionChoices(stringResource(R.string.phoneAiClip_targetDuration), listOf(15,30,45,60,90).map { it.toString() to "${it}s" }, target.toInt().toString()) { target = it.toDouble() }
-                    ClipOptionChoices(stringResource(R.string.phoneAiClip_maximumClips), (if (automatic) listOf(1,3,6) else (1..6).toList()).map { it.toString() to "Top $it" }, count.toString()) { count = it.toInt() }
+                    ClipOptionChoices(stringResource(R.string.phoneAiClip_maximumClips), (1..6).toList().map { it.toString() to "Top $it" }, count.toString()) { count = it.toInt() }
                     ClipRenderOptions(options, !loadingAssets, { options = it }, {
                         broll.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                     }, { stock = true }, previewSource = inputs.firstOrNull { it.kind == ClipInputKind.GALLERY }?.value)
@@ -401,12 +416,12 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
             }
             Button(modifier = Modifier.fillMaxWidth(), enabled = !loadingAssets && inputs.isNotEmpty() &&
                 (!requireLocal || compatible.any { it.id == model }) &&
-                (!transcript.remote || (transcript.routes.any { it.enabled } && language in listOf(null, "id", "en"))) && (!moment.remote || moment.routes.any { it.enabled }),
+                (!transcript.remote || (transcript.routes.any { it.enabled } && language in listOf(null, "id", "en"))) && (!moment.remote || moment.routes.any { it.enabled }) && moment.strategy.acceptsTarget(target),
                 onClick = {
                     val config = ClipJobConfig(model.orEmpty(), language ?: "auto", target, count, automatic,
                         transcript.json().toString(), moment.json().toString(), options.copy(export = true), longVideoBase)
-                    if (queue.submit(inputs, config, startImmediately = false)) {
-                        saveDefaults(); setup = false; inputs = emptyList(); options = defaultOptions(); startQueue()
+                    if (queue.submit(inputs, config, startImmediately = false, overrides = overrides)) {
+                        saveDefaults(); setup = false; inputs = emptyList(); overrides = emptyMap(); options = defaultOptions(); startQueue()
                     }
                 }) { Text("Add " + inputs.size + " to queue") }
         } else {
@@ -439,6 +454,32 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
             }
         }
     }
+}
+
+@Composable
+private fun SourceOverrideDialog(input: ClipJobInput, existing: ClipSourceOverride?,
+    baseTarget: Double, baseCount: Int, baseAuto: Boolean, baseMoment: AiPlan, baseOptions: BatchOptions,
+    onSave: (ClipSourceOverride) -> Unit, onReset: () -> Unit, onClose: () -> Unit) {
+    var target by remember(input.value) { mutableDoubleStateOf(existing?.target ?: baseTarget) }
+    var count by remember(input.value) { mutableIntStateOf(existing?.count ?: baseCount) }
+    var automatic by remember(input.value) { mutableStateOf(existing?.automatic ?: baseAuto) }
+    var plan by remember(input.value) { mutableStateOf(existing?.let { runCatching { AiPlan.fromJson(it.momentPlan) }.getOrNull() } ?: baseMoment) }
+    var render by remember(input.value) { mutableStateOf(existing?.let { baseOptions.applyTemplate(it.render) } ?: baseOptions) }
+    AlertDialog(onDismissRequest = onClose, title = { Text(input.name) },
+        text = { Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Override just this source; speech settings and media assets follow the shared batch.", color = ConcatColors.fgMuted)
+            ClipOptionChoices("Workflow", listOf("review" to "Review first", "auto" to "Automatic export"), if (automatic) "auto" else "review") { automatic = it == "auto" }
+            ClipOptionChoices("Target duration", listOf(15,30,45,60,90).map { it.toString() to "${it}s" }, target.toInt().toString()) { target = it.toDouble() }
+            ClipOptionChoices("Maximum clips", (1..6).map { it.toString() to "Top $it" }, count.toString()) { count = it.toInt() }
+            MomentStrategyControls(plan, true) { plan = it }
+            ClipTemplateControls(render, true) { render = it }
+            BackgroundAndAudioOptions(render, true) { render = it }
+            if (!plan.strategy.acceptsTarget(target)) Text("Duration is outside the strategy bounds.", color = ConcatColors.warn)
+            TextButton(onClick = onReset) { Text("Use shared batch settings") }
+        } },
+        confirmButton = { TextButton(enabled = plan.strategy.acceptsTarget(target) && (!plan.remote || plan.routes.any { it.enabled }),
+            onClick = { onSave(ClipSourceOverride(target, count, automatic, plan.json().toString(), render.forTemplate())) }) { Text("Save source override") } },
+        dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } })
 }
 
 @Composable

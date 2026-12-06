@@ -53,6 +53,10 @@ internal suspend fun muxDownloadedTracks(video: File, audio: File, output: File,
         }
         videoExtractor.selectTrack(vi)
         audioExtractor.selectTrack(ai)
+        require(videoExtractor.sampleTrackIndex == vi && audioExtractor.sampleTrackIndex == ai) { "Missing downloaded video or audio samples." }
+        // Android 15 can expose negative AAC priming PTS. Preserve those bytes
+        // and A/V timing by shifting both tracks together, not dropping samples.
+        val shift = -minOf(0L, videoExtractor.sampleTime, audioExtractor.sampleTime)
         val writer = MediaMuxer(output.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         muxer = writer
         val vo = writer.addTrack(vf)
@@ -70,13 +74,14 @@ internal suspend fun muxDownloadedTracks(video: File, audio: File, output: File,
         var bytes = 0L
         var previousProgress = -1
         val total = video.length() + audio.length()
-        while (videoExtractor.sampleTime >= 0 || audioExtractor.sampleTime >= 0) {
+        while (videoExtractor.sampleTrackIndex == vi || audioExtractor.sampleTrackIndex == ai) {
             currentCoroutineContext().ensureActive()
             val vTime = videoExtractor.sampleTime
             val aTime = audioExtractor.sampleTime
-            val nextVideo = vTime >= 0 && (aTime < 0 || vTime <= aTime)
+            val nextVideo = videoExtractor.sampleTrackIndex == vi && (audioExtractor.sampleTrackIndex != ai || vTime <= aTime)
             val reader = if (nextVideo) videoExtractor else audioExtractor
-            val ts = reader.sampleTime
+            val ts = reader.sampleTime + shift
+            require(ts >= 0) { "Unsupported media timestamps before the initial sample." }
             val flags = reader.sampleFlags
             require(flags and (MediaExtractor.SAMPLE_FLAG_ENCRYPTED or MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) == 0) {
                 "Encrypted or partial media samples are not supported."

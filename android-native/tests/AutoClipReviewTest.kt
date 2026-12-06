@@ -4,7 +4,7 @@ import java.nio.file.Files
 
 fun main() {
     val source = AutoClipSource("timeline", "original", "media", "track", 5.0, 90.0, "video.mp4", 100.0)
-    val first = MomentCandidate(1.0, 21.0, "Kenapa? Ini jawaban.", 99, "Kenapa?", "1 hook cue")
+    val first = MomentCandidate(1.0, 21.0, "Kenapa? Ini jawaban.", 99, "Kenapa?", "1 hook cue", cutMiddle = 5.0 to 8.0, hookReorder = 9.0 to 11.0)
     val second = MomentCandidate(40.0, 61.0, "Next moment", 60)
     val trim = MomentTrim(3.0, 15.0)
     val plan = planMomentAppend(source, 30.0, 100.0, listOf(second, first), mapOf(first.id to trim))
@@ -57,10 +57,23 @@ fun main() {
         val automatic = enhanced.copy(automatic = AutomaticPipeline(45.0, 6))
         store.save(automatic)
         check(store.load() == automatic)
-        check(runCatching { AutomaticPipeline(30.0, 2) }.isFailure)
+        check(runCatching { AutomaticPipeline(30.0, 7) }.isFailure)
+        check(AutomaticPipeline(30.0, 5).count == 5)
         val rich = options.copy(aspect = "portrait", reframe = "face", resolution = 1080, quality = "Higher",
             autoEmoji = true, hookZoom = true, brollPaths = listOf("/a.mp4", "/b.jpg"), autoBroll = true, brollTransition = true, stockBroll = true)
-        val draft = MomentDraft("Edited title", mapOf(CaptionEditKey(0, 0) to "Dua", CaptionEditKey(0, 1) to ""))
+        val editorial = PlannedMoment(first.id, 6.0, 20.0, 0.0)
+        check(editorialSlices(editorial, 5.0, 30.0, first, "cut") == listOf(6.0 to 4.0, 13.0 to 13.0))
+        check(editorialSlices(editorial, 5.0, 30.0, first, "hook") == listOf(14.0 to 2.0, 6.0 to 8.0, 16.0 to 10.0))
+        check(runCatching { editorialSlices(editorial.copy(sourceStart = 15.0, duration = 10.0), 5.0, 30.0, first, "hook") }.isFailure)
+        val stitched = editorialCaptionWindow(listOf(SpeechLine(9.0,11.0,"hook"),SpeechLine(1.0,3.0,"intro")).sortedBy { it.start },
+            editorialSlices(editorial, 5.0, 30.0, first, "hook"), 5.0)
+        check(stitched.map { it.text } == listOf("hook","intro") && stitched.map { it.start } == listOf(0.0,2.0))
+        val recipe = rich.copy(background = "color", backgroundColor = "#102438", sourceVolume = 50).forTemplate()
+        check(recipe.assets.isEmpty() && !recipe.stockBroll)
+        check(rich.applyTemplate(recipe).assets == rich.assets && rich.applyTemplate(recipe).stockBroll)
+        check(rich.withQuickStyle(recipe).sourceVolume == 50 && rich.withQuickStyle(recipe).assets == rich.assets)
+        check(rich.fingerprint() != rich.withQuickStyle(recipe).fingerprint())
+        val draft = MomentDraft("Edited title", mapOf(CaptionEditKey(0, 0) to "Dua", CaptionEditKey(0, 1) to ""), recipe, "hook")
         val restored = enhanced.copy(trims = mapOf(first.id to MomentTrim(0.0, 25.0)),
             transcriptPlanJson = "route snapshot", momentPlanJson = "rank snapshot", jobOptions = rich,
             selected = setOf(second.id), drafts = mapOf(first.id to draft),

@@ -35,18 +35,21 @@ internal suspend fun smokeMuxDownloadedTracks(speechFixture: File, cacheDir: Fil
                     val track = muxer.addTrack(reader.getTrackFormat(index))
                     muxer.start()
                     started = true
+                    // API 35 may expose AAC priming samples with negative PTS.
+                    // sampleTrackIndex, not PTS sign, distinguishes media from EOF.
+                    require(reader.sampleTrackIndex == index) { "Fixture has no $mime samples." }
                     val base = reader.sampleTime
-                    require(base >= 0)
                     val bytes = ByteBuffer.allocateDirect(1024 * 1024)
                     val info = MediaCodec.BufferInfo()
                     var count = 0
-                    while (reader.sampleTime >= 0 && reader.sampleTime - base < 1_100_000L) {
+                    while (reader.sampleTrackIndex == index && reader.sampleTime - base < 1_100_000L) {
                         currentCoroutineContext().ensureActive()
                         bytes.clear()
                         val size = reader.readSampleData(bytes, 0)
                         require(size in 1..bytes.capacity())
                         bytes.position(0)
                         bytes.limit(size)
+                        require(reader.sampleTime >= base) { "$mime fixture timestamps precede its initial sample." }
                         info.set(0, size, reader.sampleTime - base,
                             if (reader.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0)
                                 MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
@@ -77,7 +80,7 @@ internal suspend fun smokeMuxDownloadedTracks(speechFixture: File, cacheDir: Fil
                     val buffer = ByteBuffer.allocateDirect(1024 * 1024)
                     var count = 0
                     var bytes = 0L
-                    while (reader.sampleTime >= 0) {
+                    while (reader.sampleTrackIndex == index) {
                         currentCoroutineContext().ensureActive()
                         buffer.clear()
                         val n = reader.readSampleData(buffer, 0)

@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import app.concat.editor.ai.providers.*
+import app.concat.editor.ui.editor.MomentStrategyControls
 import app.concat.editor.concat
 import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.theme.ConcatType
@@ -110,11 +111,9 @@ internal fun AiProviderSettings() {
                 OutlinedButton(onClick = { edit = RouteEditor(task, null) }, enabled = !busy,
                     modifier = Modifier.fillMaxWidth()) { Text("Add provider / model") }
                 if (task == AiTask.MOMENT) {
-                    var prompt by remember(revision) { mutableStateOf(plan.customPrompt) }
-                    OutlinedTextField(prompt, { prompt = it.take(2000) }, label = { Text("Custom editorial prompt (optional)") },
-                        modifier = Modifier.fillMaxWidth(), minLines = 2, maxLines = 4, enabled = !busy)
-                    TextButton(onClick = { change { ai.save(task, plan.copy(customPrompt = prompt)) } },
-                        enabled = !busy && prompt != plan.customPrompt) { Text("Save prompt") }
+                    MomentStrategyControls(plan, !busy) { selected ->
+                        change { ai.save(task, selected) }
+                    }
                 }
             }
         }

@@ -2,6 +2,7 @@
 package app.concat.editor.ai.jobs
 
 import app.concat.editor.ui.editor.BatchOptions
+import app.concat.editor.ui.editor.applyTemplate
 import app.concat.editor.ui.editor.AutoClipState
 import app.concat.editor.ui.editor.AutomaticPipeline
 import app.concat.editor.ui.editor.readBatchOptions
@@ -34,10 +35,26 @@ internal data class ClipJobConfig(
 ) {
     init {
         require(target.isFinite() && target in 10.0..90.0 && count in 1..6)
-        require(!automatic || count in setOf(1, 3, 6))
         require(localModel.length <= 80 && language.length in 1..20)
         require(transcriptPlan.length <= 256000 && momentPlan.length <= 256000)
     }
+}
+
+/** Per-source settings are resolved at submission, never read from mutable UI defaults. */
+internal data class ClipSourceOverride(
+    val target: Double, val count: Int, val automatic: Boolean,
+    val momentPlan: String, val render: BatchOptions,
+) {
+    fun resolve(base: ClipJobConfig): ClipJobConfig = base.copy(
+        target = target, count = count, automatic = automatic, momentPlan = momentPlan,
+        render = base.render.applyTemplate(render))
+}
+
+internal fun snapshotClipJobs(inputs: List<ClipJobInput>, base: ClipJobConfig,
+    overrides: Map<String, ClipSourceOverride> = emptyMap()): List<ClipQueueJob> {
+    val unique = inputs.distinctBy { it.kind to it.value }
+    require(unique.size in 1..20) { "Choose between 1 and 20 distinct videos per batch." }
+    return unique.map { ClipQueueJob(it, overrides[it.value]?.resolve(base) ?: base) }
 }
 
 internal data class ClipQueueJob(

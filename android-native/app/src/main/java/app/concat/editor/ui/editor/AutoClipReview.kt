@@ -116,6 +116,9 @@ internal data class BatchOptions(
     val brollPaths: List<String> = emptyList(), val autoBroll: Boolean = false,
     val brollTransition: Boolean = false, val captionLayout: String = "style",
     val stockBroll: Boolean = false,
+    val background: String = "none",
+    val backgroundColor: String = "#101114",
+    val sourceVolume: Int = 100,
 ) {
     init {
         require(aspect in setOf("source", "portrait", "landscape", "square"))
@@ -123,6 +126,8 @@ internal data class BatchOptions(
         require(resolution in setOf(0, 480, 720, 1080, 1440, 2160) && fps in setOf(0, 24, 25, 30, 50, 60))
         require(quality in setOf("", "Smaller", "Recommended", "Higher") && brollPaths.size <= 10)
         require(captionLayout in setOf("style", "short", "twoLines", "oneWord"))
+        require(background in setOf("none", "blur", "color") && backgroundColor.matches(Regex("#[0-9A-Fa-f]{6}")))
+        require(sourceVolume in 0..100)
     }
     val assets: List<String> get() = (listOf(broll).filter { it.isNotBlank() } + brollPaths).distinct()
 
@@ -133,13 +138,14 @@ internal data class BatchOptions(
 
     fun legacyCompatible() = aspect == "portrait" && reframe == "fit" && resolution == 0 && fps == 0 &&
         quality.isEmpty() && keywordHighlight && !autoEmoji && !hookZoom && brollPaths.isEmpty() &&
-        !autoBroll && !brollTransition && captionLayout == "style" && !stockBroll
+        !autoBroll && !brollTransition && captionLayout == "style" && !stockBroll && background == "none" && sourceVolume == 100
 
     fun fingerprint(): String = java.security.MessageDigest.getInstance("SHA-256")
         .digest(listOf(captions, style, placement, title, watermark, zoom, broll, progress, emoji, fade,
             aspect, reframe, resolution, fps, quality, keywordHighlight, autoEmoji, hookZoom,
             brollPaths.joinToString("\u0001"), autoBroll, brollTransition, captionLayout)
             .let { if (stockBroll) it + "stock-broll-v1" else it }
+            .let { if (background != "none" || sourceVolume != 100) it + listOf("quick-style-v1", background, backgroundColor, sourceVolume) else it }
             .joinToString("\u0000").toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 }
@@ -149,7 +155,7 @@ internal data class PendingBatch(val ids: List<MomentId>, val options: BatchOpti
 }
 
 internal data class AutomaticPipeline(val target: Double, val count: Int, val options: BatchOptions? = null) {
-    init { require(target in 10.0..90.0 && count in setOf(1, 3, 6)) }
+    init { require(target in 10.0..90.0 && count in 1..6) }
 }
 
 internal data class AutoClipState(
@@ -284,6 +290,8 @@ internal class AutoClipReviewStore(private val file: File, private val history: 
         state.drafts.entries.forEachIndexed { i, (key, draft) ->
             id("draft.$i", key)
             draft.title?.let { put("draft.$i.title", it) }
+            put("draft.$i.editChoice", draft.editChoice)
+            draft.renderOverride?.let { put("draft.$i.render.exists", true); it.write(p, "draft.$i.render") }
             put("draft.$i.corrections", draft.corrections.size)
             draft.corrections.entries.forEachIndexed { j, (word, text) ->
                 put("draft.$i.word.$j.line", word.line); put("draft.$i.word.$j.word", word.word); put("draft.$i.word.$j.text", text)
@@ -303,6 +311,10 @@ internal class AutoClipReviewStore(private val file: File, private val history: 
         state.candidates.forEachIndexed { i, m ->
             id("candidate.$i", m.id); put("candidate.$i.text", m.text); put("candidate.$i.score", m.score)
             put("candidate.$i.title", m.title); put("candidate.$i.reason", m.reason)
+            put("candidate.$i.post", m.postCaption); put("candidate.$i.hashtags", m.hashtags)
+            put("candidate.$i.advice", m.editAdvice); put("candidate.$i.opening", m.opening); put("candidate.$i.closing", m.closing)
+            m.cutMiddle?.let { put("candidate.$i.cutStart", it.first); put("candidate.$i.cutEnd", it.second) }
+            m.hookReorder?.let { put("candidate.$i.hookStart", it.first); put("candidate.$i.hookEnd", it.second) }
         }
         put("trims", state.trims.size)
         state.trims.entries.forEachIndexed { i, (key, trim) ->
@@ -370,7 +382,11 @@ internal class AutoClipReviewStore(private val file: File, private val history: 
             val key = id("candidate.$i")
             require(key.end <= source.length + 0.001)
             MomentCandidate(key.start, key.end, s("candidate.$i.text"), n("candidate.$i.score", 99),
-                s("candidate.$i.title"), s("candidate.$i.reason"))
+                s("candidate.$i.title"), s("candidate.$i.reason"), p.getProperty("candidate.$i.post", ""),
+                p.getProperty("candidate.$i.hashtags", ""), p.getProperty("candidate.$i.advice", ""),
+                p.getProperty("candidate.$i.opening", ""), p.getProperty("candidate.$i.closing", ""),
+                p.getProperty("candidate.$i.cutStart")?.toDouble()?.let { it to s("candidate.$i.cutEnd").toDouble() },
+                p.getProperty("candidate.$i.hookStart")?.toDouble()?.let { it to s("candidate.$i.hookEnd").toDouble() })
         }
         require(candidates.map { it.id }.distinct().size == candidates.size)
         val trims = List(n("trims", 6)) { i ->
@@ -415,7 +431,9 @@ internal class AutoClipReviewStore(private val file: File, private val history: 
                 require(word.line in lines.indices && (if (word.word == -1) lines[word.line].words.isEmpty() else word.word in lines[word.line].words.indices))
                 word to s("draft.$i.word.$j.text")
             }.toMap()
-            key to MomentDraft(p.getProperty("draft.$i.title"), corrections)
+            key to MomentDraft(p.getProperty("draft.$i.title"), corrections,
+                if (p.getProperty("draft.$i.render.exists") == "true") readBatchOptions(p, "draft.$i.render") else null,
+                p.getProperty("draft.$i.editChoice", "none"))
         }.toMap()
         return AutoClipState(source = source, lines = lines, candidates = candidates, trims = trims,
             receipts = receipts, pending = pending, target = target, limit = limit,

@@ -144,7 +144,7 @@ object Smoke {
                 // Seed real-shaped timed ASR data, not an external AI model or credentials.
                 withContext(Dispatchers.Main) {
                     val source = checkNotNull(AutoClipSource.capture(original, sourceClip.id))
-                    val candidate = MomentCandidate(.5, 1.5, "Tips penting", 90, "Original title")
+                    val candidate = MomentCandidate(.5, 1.5, "Tips penting", 90, "Original title", hookReorder = .9 to 1.3)
                     val timed = listOf(SpeechLine(.6, 1.3, "Tips penting",
                         listOf(TimedSpeechWord(.6, .85, "Tips"), TimedSpeechWord(.9, 1.3, "penting"))))
                     val opts = defaultClipOptions().copy(export = false, title = true, progress = true, hookZoom = true,
@@ -171,7 +171,8 @@ object Smoke {
                     } finally { sample.recycle() }
                     check(app.api.listProjects().map { it.path } == recentsBefore) { "Native style preview polluted project history." }
                     Log.i(TAG, "smoke: transient native style preview preserves original project history")
-                    val draft = MomentDraft("Corrected title", mapOf(CaptionEditKey(0, 0) to "Info"))
+                    val draft = MomentDraft("Corrected title", mapOf(CaptionEditKey(0, 0) to "Info"),
+                        opts.copy(background = "color", backgroundColor = "#102438", sourceVolume = 50).forTemplate(), "hook")
                     val checkpoint = AutoClipReviewStore.forProject(app.filesDir, path)
                     withContext(Dispatchers.IO) {
                         checkpoint.save(AutoClipState(source = source, lines = timed, candidates = listOf(candidate),
@@ -192,6 +193,9 @@ object Smoke {
                         val batchView = app.api.open(batchPath)
                         try {
                             check(batchView.clips.any { it.kind == ClipKind.Video && it.keys["scale"].orEmpty().size >= 2 })
+                            val sourceSlices = batchView.clips.filter { it.kind == ClipKind.Video }.sortedBy { it.start }
+                            check(sourceSlices.size == 3 && kotlin.math.abs(sourceSlices.first().sourceStart - (source.offset + .9)) < .04) { "Native editorial hook reorder failed" }
+                            check(sourceSlices.all { kotlin.math.abs(it.volume - 0.5) < 0.001 }) { "Quick Edit volume not applied to native output" }
                             check(batchView.tracks.any { it.captions != null })
                             check(batchView.clips.any { it.kind == ClipKind.Shape })
                             check(batchView.clips.any { it.kind == ClipKind.Text && it.text?.optString("content") == "Corrected title" &&
