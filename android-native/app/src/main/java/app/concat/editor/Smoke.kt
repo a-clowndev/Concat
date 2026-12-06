@@ -212,7 +212,7 @@ object Smoke {
                     suspend fun awaitJob() {
                         val job = withTimeout(90_000) { queue.jobs.first { jobs -> jobs.any { it.id == jobId &&
                             it.status in setOf(ClipJobStatus.COMPLETE, ClipJobStatus.FAILED, ClipJobStatus.PAUSED) } }.first { it.id == jobId } }
-                        check(job.status == ClipJobStatus.COMPLETE) { job.error }
+                        check(job.status == ClipJobStatus.COMPLETE) { "Queue ${job.id}: ${job.status} / ${job.stage} / ${job.error.ifBlank { "(no error recorded)" }}" }
                         withTimeout(10_000) { queue.running.first { !it } }
                     }
                     awaitJob()
@@ -253,7 +253,7 @@ object Smoke {
                                 it.status in setOf(ClipJobStatus.COMPLETE, ClipJobStatus.FAILED, ClipJobStatus.PAUSED) } }
                                 .first { it.id == speechJobId }
                         }
-                        check(result.status == ClipJobStatus.COMPLETE) { result.error }
+                        check(result.status == ClipJobStatus.COMPLETE) { "Speech queue: ${result.status} / ${result.stage} / ${result.error.ifBlank { "(no error recorded)" }}" }
                         withTimeout(10_000) { queue.running.first { !it } }
                         val review = withContext(Dispatchers.IO) { AutoClipReviewStore.forProject(app.filesDir, result.project).load() }
                         check(review.language == "id" && review.speechModel == "tiny-q5_1")

@@ -22,7 +22,7 @@ class AnalysisForeground(private val context: Context) {
         mutable.value = AnalysisProgress(owner, "Preparing Auto Clip", 0f)
         cancelAction = cancel
         return try {
-            ContextCompat.startForegroundService(context, Intent(context, AnalysisService::class.java))
+            ContextCompat.startForegroundService(context, Intent(context, AnalysisService::class.java).putExtra(AnalysisService.OWNER, owner))
             true
         } catch (_: Exception) {
             mutable.value = null; cancelAction = null

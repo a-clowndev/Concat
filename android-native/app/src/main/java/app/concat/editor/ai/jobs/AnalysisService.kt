@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import app.concat.editor.MainActivity
@@ -33,78 +34,94 @@ class AnalysisService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var watching: Job? = null
     private var wake: PowerManager.WakeLock? = null
-    private var watchedOwner: String? = null
-    private var latestStartId: Int = 0
+    private val leases = AnalysisLeaseGuard()
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        latestStartId = startId
         val job = concat.analysis
         if (intent?.action == CANCEL) {
-            intent.getStringExtra("analysisOwner")?.let(job::cancel)
+            intent.getStringExtra(OWNER)?.let(job::cancel)
             if (job.state.value?.background != true) stopSelf(startId)
             return START_NOT_STICKY
         }
         val manager = getSystemService(NotificationManager::class.java)
         channels(this)
-        val initial = job.state.value
-        watchedOwner = initial?.takeIf { it.background }?.owner
+        val initial = job.state.value?.takeIf { it.background }
+        val requested = intent?.getStringExtra(OWNER)
+        // Intent delivery is asynchronous. A service created by an old lease must
+        // never claim, watch or cancel a newer lease simply by reading StateFlow.
+        val accepted = leases.accept(requested, initial?.owner)
+        if (!accepted && leases.owner != null && leases.owner == initial?.owner) return START_NOT_STICKY
+        watching?.cancel()
+        watching = null
+        releaseWake()
         try {
-            val notification = notification(initial)
+            val notification = notification(initial?.takeIf { accepted })
             if (Build.VERSION.SDK_INT >= 29) startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             else startForeground(ID, notification)
-            // No screen lock. Keep CPU awake while the owner is doing user-requested work;
-            // time-bounded even if the service fails before its normal release path.
-            if (wake?.isHeld != true && initial?.background == true) {
-                wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
-                    "${packageName}:AutoClip").apply {
-                    setReferenceCounted(false)
-                    acquire(6L * 60 * 60 * 1000)
-                }
+            if (!accepted) {
+                leases.clear()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf(startId)
+                return START_NOT_STICKY
             }
-        } catch (_: Exception) {
-            watchedOwner?.let(job::cancel)
+            wake = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                "${packageName}:AutoClip").apply {
+                setReferenceCounted(false)
+                acquire(6L * 60 * 60 * 1000)
+            }
+        } catch (failure: Exception) {
+            Log.e("concat", "Analysis foreground service could not acquire its lease", failure)
+            leases.clear()?.let(job::cancel)
+            releaseWake()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        if (watching == null) watching = scope.launch {
+        val bound = checkNotNull(requested)
+        watching = scope.launch {
             job.state.collect { value ->
-                if (value == null || !value.background) {
-                    watchedOwner = null
-                    wake?.let { if (it.isHeld) it.release() }
-                    wake = null
+                if (leases.owner != bound) return@collect
+                if (value?.background != true || value.owner != bound) {
+                    // Retire only this start. Never adopt the next owner until its
+                    // explicit service start is delivered by Android.
+                    leases.clear()
+                    releaseWake()
                     stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf(latestStartId)
-                } else {
-                    watchedOwner = value.owner
-                    if (canNotify(this@AnalysisService)) manager.notify(ID, notification(value))
+                    stopSelf(startId)
+                    return@collect
                 }
+                if (canNotify(this@AnalysisService)) manager.notify(ID, notification(value))
             }
         }
         return START_NOT_STICKY
     }
 
+    private fun releaseWake() {
+        wake?.let { if (it.isHeld) it.release() }
+        wake = null
+    }
+
     override fun onTimeout(startId: Int, fgsType: Int) {
-        watchedOwner?.let(concat.analysis::cancel)
+        leases.clear()?.let(concat.analysis::cancel)
+        watching?.cancel()
+        releaseWake()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(startId)
     }
 
     override fun onDestroy() {
-        // An OS/service termination may not kill the app process. Stop active work and
-        // let its controller unwind/checkpoint before the queue can be claimed again.
-        watchedOwner?.let(concat.analysis::cancel)
+        // Cancel only the owner this service accepted, never a queued/new owner.
+        leases.clear()?.let(concat.analysis::cancel)
         scope.cancel()
-        wake?.let { if (it.isHeld) it.release() }
-        wake = null
+        releaseWake()
         super.onDestroy()
     }
 
     private fun notification(value: AnalysisProgress?): Notification {
         val open = openIntent(this, value?.jobId, value?.owner?.startsWith("queue-") == true)
         val cancelIntent = Intent(this, AnalysisService::class.java).setAction(CANCEL)
-        value?.owner?.let { cancelIntent.putExtra("analysisOwner", it).setData(Uri.parse("concat://ai-clip/cancel/$it")) }
+        value?.owner?.let { cancelIntent.putExtra(OWNER, it).setData(Uri.parse("concat://ai-clip/cancel/$it")) }
         val cancel = PendingIntent.getService(this, 31, cancelIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val progress = value?.progress ?: 0f
@@ -125,6 +142,7 @@ class AnalysisService : Service() {
     }
 
     companion object {
+        internal const val OWNER = "analysisOwner"
         private const val ID = 30
         private const val CHANNEL = "auto-clip"
         private const val FINISHED_CHANNEL = "auto-clip-finished"
