@@ -55,6 +55,7 @@ object AiEngine {
         if (selected.protocol == AiProtocol.GEMINI && java.net.URI(selected.baseUrl).host.equals("generativelanguage.googleapis.com", true)) {
             require(key.isNotBlank()) { "Masukkan API key dari Google AI Studio." }
         }
+        if (selected.isGeminiLiveTranscribe) return GeminiLive.transcribe(selected, key, pcm, language, resumeDir, progress)
         var chunkSize = when {
             selected.isGeminiTranscribe -> GEMINI_ASR_CHUNK
             selected.protocol == AiProtocol.GEMINI -> GEMINI_PROMPT_CHUNK

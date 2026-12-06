@@ -40,14 +40,17 @@ data class AiRoute(
             "Setujui risiko HTTP tanpa enkripsi untuk endpoint lokal."
         }
         val modelId = model.trim().removePrefix("models/")
-        require(modelId != GEMINI_TRANSCRIBE_MODEL || protocol == AiProtocol.GEMINI) { "Model Gemini Transcribe membutuhkan protokol Google AI Studio / Gemini, bukan OpenAI-compatible." }
+        require(modelId !in setOf(GEMINI_TRANSCRIBE_MODEL, GEMINI_LIVE_TRANSCRIBE_MODEL) || protocol == AiProtocol.GEMINI) { "Model Gemini Transcribe membutuhkan protokol Google AI Studio / Gemini, bukan OpenAI-compatible." }
         if(uri.host.equals("generativelanguage.googleapis.com",true) && protocol==AiProtocol.GEMINI) {
             require(uri.path.trimEnd('/') in listOf("/v1beta","/v1")) { "Endpoint Gemini harus base URL https://generativelanguage.googleapis.com/v1beta (tanpa /interactions atau /models)." }
             if(task==AiTask.TRANSCRIPT)require(uri.path.trimEnd('/')=="/v1beta") { "Endpoint Gemini harus /v1beta untuk transkripsi." }
         }
         require(protocol != AiProtocol.GEMINI || modelId.matches(Regex("[A-Za-z0-9._-]+"))) { "ID model Gemini tidak valid." }
         if (protocol == AiProtocol.GEMINI) {
-            require(!modelId.endsWith("-transcribe-live")) { "Model Live membutuhkan WebSocket. Pilih gemini-3.5-transcribe untuk file audio." }
+            if (isGeminiLiveTranscribe) {
+                require(task == AiTask.TRANSCRIPT) { "Gemini Transcribe hanya untuk transkripsi, bukan pencarian momen." }
+                require(base == AiProtocol.GEMINI.defaultUrl) { "Endpoint Gemini harus https://generativelanguage.googleapis.com/v1beta untuk Live." }
+            } else require(!modelId.contains("-live")) { "Model Live membutuhkan adapter WebSocket khusus." }
             require(task != AiTask.MOMENT || !isGeminiTranscribe) { "Gemini Transcribe hanya untuk transkripsi, bukan pencarian momen." }
         }
         return copy(label = label.trim(), model = model.trim(), baseUrl = base)
@@ -55,8 +58,10 @@ data class AiRoute(
 
     val isGeminiTranscribe: Boolean
         get() = protocol == AiProtocol.GEMINI && model.trim().removePrefix("models/") == GEMINI_TRANSCRIBE_MODEL
+    val isGeminiLiveTranscribe: Boolean
+        get() = protocol == AiProtocol.GEMINI && model.trim().removePrefix("models/") == GEMINI_LIVE_TRANSCRIBE_MODEL
     val isGeminiEstimatedTiming: Boolean
-        get() = protocol == AiProtocol.GEMINI && !isGeminiTranscribe
+        get() = protocol == AiProtocol.GEMINI && !isGeminiTranscribe && !isGeminiLiveTranscribe
 
     fun endpoint(path: String): String = baseUrl.trimEnd('/') + "/" + path.trimStart('/')
     fun json() = JSONObject().put("id", id).put("label", label).put("protocol", protocol.name)
@@ -64,6 +69,7 @@ data class AiRoute(
         .apply { if (localHttpOptIn) put("localHttpOptIn", true) }
     companion object {
         const val GEMINI_TRANSCRIBE_MODEL = "gemini-3.5-transcribe"
+        const val GEMINI_LIVE_TRANSCRIBE_MODEL = "gemini-3.5-transcribe-live"
         fun fromJson(o: JSONObject) = AiRoute(o.getString("id"), o.getString("label"), AiProtocol.valueOf(o.getString("protocol")),
             o.getString("baseUrl"), o.getString("model"), o.optBoolean("enabled", true), o.optBoolean("localHttpOptIn", false))
     }

@@ -382,7 +382,8 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                     remote = { route ->
                         AiEngine.transcribe(route, ai.key(route), pcm, snapshot.language, work, resume) { progress ->
                             state.update { it.copy(progress = progress / 100f) }
-                        }.map { SpeechLine(it.a, it.b, it.w, listOf(TimedSpeechWord(it.a, it.b, it.w))) }
+                        }.map { SpeechLine(it.a, it.b, it.w,
+                            if (route.isGeminiLiveTranscribe) emptyList() else listOf(TimedSpeechWord(it.a, it.b, it.w))) }
                     })
             }
         } finally { withContext(NonCancellable + Dispatchers.IO) { work.deleteRecursively() } }
@@ -407,7 +408,11 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                     startNative(snapshot, source)
                     return@launch
                 }
-                val provider = result.source + if (result.route?.isGeminiEstimatedTiming == true) " (estimated timing)" else ""
+                val provider = result.source + when {
+                    result.route?.isGeminiLiveTranscribe == true -> " (experimental · utterance timing)"
+                    result.route?.isGeminiEstimatedTiming == true -> " (estimated timing)"
+                    else -> ""
+                }
                 state.update { it.copy(lines = result.value, transcriptProvider = provider) }
                 checkpoint()
                 withContext(Dispatchers.IO) {

@@ -158,11 +158,23 @@ jobs:
             rm -f "$tmp/json.jar"
           done
           echo "3ea61b2a06e31edf1c91134fe9106b0ebb16628be169f3db75bc7a2b06b45796  $tmp/json.jar" | sha256sum -c -
+          download_verified() {
+            local artifact="$1" file="$2" digest="$3" base
+            for base in https://repo.maven.apache.org/maven2 https://repo1.maven.org/maven2 https://maven-central.storage-download.googleapis.com/maven2; do
+              if curl --fail --silent --show-error --location --retry 2 --retry-delay 3 --connect-timeout 15 --max-time 60 "$base/$artifact" -o "$tmp/$file" &&
+                 echo "$digest  $tmp/$file" | sha256sum -c -; then return 0; fi
+              rm -f "$tmp/$file"
+            done
+            return 1
+          }
+          download_verified com/squareup/okhttp3/okhttp/4.12.0/okhttp-4.12.0.jar okhttp.jar b1050081b14bb7a3a7e55a4d3ef01b5dcfabc453b4573a4fc019767191d5f4e0
+          download_verified com/squareup/okio/okio-jvm/3.6.0/okio-jvm-3.6.0.jar okio.jar 67543f0736fc422ae927ed0e504b98bc5e269fda0d3500579337cb713da28412
           kotlin_lib="$(dirname "$(readlink -f "$(command -v kotlinc)")")/../lib"
-          cp="$tmp/json.jar:$kotlin_lib/kotlinx-coroutines-core-jvm.jar"
-          kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/ai/providers/{AiConfig,AiHttp,AiDiagnostics,AiEngine,AiRateGate,AiTypes}.kt android-native/tests/{AiEngineTest,AiRateTest}.kt -include-runtime -d "$tmp/tests.jar"
+          cp="$tmp/json.jar:$tmp/okhttp.jar:$tmp/okio.jar:$kotlin_lib/kotlinx-coroutines-core-jvm.jar"
+          kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/ai/providers/{AiConfig,AiHttp,AiDiagnostics,AiEngine,AiRateGate,AiTypes,GeminiLive}.kt android-native/tests/{AiEngineTest,AiRateTest,GeminiLiveTest}.kt -include-runtime -d "$tmp/tests.jar"
           java -cp "$tmp/tests.jar:$cp" app.concat.editor.ai.providers.AiEngineTestKt
           java -cp "$tmp/tests.jar:$cp" app.concat.editor.ai.providers.AiRateTestKt
+          java -cp "$tmp/tests.jar:$cp" app.concat.editor.ai.providers.GeminiLiveTestKt
           kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/media/{DirectMediaDownload,PixabayStock,YoutubeMediaLink,SourceVideoFormat}.kt android-native/tests/AddonMediaTest.kt -include-runtime -d "$tmp/media-tests.jar"
           java -cp "$tmp/media-tests.jar:$cp" app.concat.editor.media.AddonMediaTestKt
           kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/api/Model.kt android-native/app/src/main/java/app/concat/editor/models/SpeechModelSelection.kt android-native/tests/SpeechModelSelectionTest.kt -include-runtime -d "$tmp/speech-tests.jar"

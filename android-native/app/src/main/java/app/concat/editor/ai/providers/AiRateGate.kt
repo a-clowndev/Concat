@@ -21,7 +21,11 @@ data class AiRateLimits(val rpm:Int=0,val tpm:Int=0,val rpd:Int=0) {
     init { require(rpm in 0..60000 && tpm in 0..100000000 && rpd in 0..1000000) {"Batas AI di luar rentang."} }
     fun json()=JSONObject().put("rpm",rpm).put("tpm",tpm).put("rpd",rpd)
     companion object {
-        fun defaults(route:AiRoute)=if(route.isGeminiTranscribe) AiRateLimits(3,10000,25) else AiRateLimits()
+        fun defaults(route:AiRoute)=when {
+            route.isGeminiTranscribe -> AiRateLimits(3,10000,25)
+            route.isGeminiLiveTranscribe -> AiRateLimits(0,20000,0)
+            else -> AiRateLimits()
+        }
         fun read(o:JSONObject)=AiRateLimits(o.getInt("rpm"),o.getInt("tpm"),o.getInt("rpd"))
     }
     fun summary()="${if(rpm==0) "∞" else rpm} RPM · ${if(tpm==0) "∞" else tpm} TPM · ${if(rpd==0) "∞" else rpd} RPD"

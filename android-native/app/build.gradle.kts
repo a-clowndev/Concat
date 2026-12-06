@@ -91,6 +91,7 @@ dependencies {
     // UniFFI's Kotlin calls the engine through JNA.
     implementation("net.java.dev.jna:jna:5.15.0@aar")
     implementation("com.google.mlkit:face-detection:16.1.7")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
     // Separate HTTPS tracks are merged with Android MediaMuxer. Do not ship the
     // wrapper FFmpeg archive: it includes several incompatible 4-KiB WebP ELFs.

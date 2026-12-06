@@ -343,3 +343,11 @@ https://unsplash.com/photos/2v921tlqdXE), used under the Unsplash License. The s
 and is embedded in the app; each card is the effect's own shader run over
 it on the GPU when the app first needs the card (`concat-host`'s
 `cards.rs`).
+
+## OkHttp and Okio (Android Gemini Live)
+
+The optional Gemini Live transcription provider uses OkHttp 4.12.0 and its
+Okio 3.6.0 dependency for WebSocket transport. Both are Apache License 2.0
+(Copyright Square, Inc.); see
+https://github.com/square/okhttp/blob/parent-4.12.0/LICENSE.txt and
+https://github.com/square/okio/blob/3.6.0/LICENSE.

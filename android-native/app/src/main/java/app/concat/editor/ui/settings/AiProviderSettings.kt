@@ -77,6 +77,7 @@ internal fun AiProviderSettings() {
                             Column(Modifier.weight(1f)) {
                                 Text("${index + 1}. ${route.label}", style = ConcatType.heading)
                                 Text("${route.protocol.title} · ${route.model}", color = ConcatColors.fgMuted, style = ConcatType.label)
+                                if (route.isGeminiLiveTranscribe) Text("Experimental · up to 9 min/session · utterance timing only", color = ConcatColors.warn, style = ConcatType.caption)
                                 Text(if (ai.hasKey(route)) "Encrypted API key saved" else "No API key saved",
                                     color = ConcatColors.fgMuted, style = ConcatType.caption)
                             }
@@ -209,6 +210,9 @@ private fun ProviderRouteDialog(request: RouteEditor, onClose: () -> Unit, onSav
             OutlinedTextField(label, { label = it.take(80) }, label = { Text("Name") }, singleLine = true)
             OutlinedTextField(base, { base = it.take(2048); localHttp = false }, label = { Text("Base URL") }, singleLine = true)
             OutlinedTextField(model, { model = it.take(200) }, label = { Text("Model ID") }, singleLine = true)
+            if (protocol == AiProtocol.GEMINI && model.trim().removePrefix("models/") == AiRoute.GEMINI_LIVE_TRANSCRIBE_MODEL) {
+                Text("Experimental Live transcription: streams at real-time pace, sessions up to 9 minutes, only timestamps for whole utterances. Missing or invalid timestamps fail safely; no word-by-word timing.", color = ConcatColors.warn, style = ConcatType.label)
+            }
             if (old != null) Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(alterKey, { alterKey = it; key = "" }); Text("Replace or clear saved key")
             }

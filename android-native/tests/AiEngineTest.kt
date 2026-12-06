@@ -29,6 +29,13 @@ fun main(): Unit = runBlocking {
     check(native.copy(model="models/gemini-3.5-transcribe").validate(AiTask.TRANSCRIPT).isGeminiTranscribe)
     rejected { native.validate(AiTask.MOMENT) }
     rejected { native.copy(model="gemini-3.5-transcribe-live").validate(AiTask.TRANSCRIPT) }
+    val live = native.copy(baseUrl=AiProtocol.GEMINI.defaultUrl,model="models/gemini-3.5-transcribe-live").validate(AiTask.TRANSCRIPT)
+    check(live.isGeminiLiveTranscribe && !live.isGeminiTranscribe && !live.isGeminiEstimatedTiming)
+    check(AiRateLimits.defaults(live)==AiRateLimits(0,20000,0))
+    rejected { live.validate(AiTask.MOMENT) }
+    rejected { live.copy(protocol=AiProtocol.OPENAI).validate(AiTask.TRANSCRIPT) }
+    rejected { live.copy(baseUrl="https://example.com/v1beta").validate(AiTask.TRANSCRIPT) }
+    rejected { live.copy(model="gemini-3.8-live").validate(AiTask.TRANSCRIPT) }
     check(estimated.validate(AiTask.MOMENT) == estimated)
     check(AiPlan.fromJson(AiPlan(true,true,listOf(native,estimated,r)).json().toString()) == AiPlan(true,true,listOf(native,estimated,r)))
     rejected { r.copy(protocol=AiProtocol.ANTHROPIC).validate(AiTask.TRANSCRIPT) }
