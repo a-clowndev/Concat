@@ -7,3 +7,9 @@ Source roadmap: Klip Multi AI HANDOFF, integration/concat-first-ai-clipper. Conc
 - P4: reusable render recipes, named and versioned saves, canvas background, source audio level, per-source overrides, canonical link deduplication, multi-source queue, review-first default. Existing native template and timeline tools remain available. Recipes are not arbitrary multi-slot template automation: automatic two-camera podcast and arbitrary slot binding are not implemented.
 
 Tests: existing standalone rank/review/provider/queue tests plus strategy snapshots, output style persistence, frame-grid slice planning, caption remapping, and native smoke for editorial hook reorder and volume. Both Android architecture builds and emulator smoke remain release gates. No green result is assumed until Actions completes.
+
+## Verification — run 19
+- Source commit: 57a86bc28b1b8837334b8bf32b057c7c0c3c9eb6.
+- [Actions run 47648018406](https://github.com/a-clowndev/Concat/actions/runs/47648018406): ARM64 and x86_64 APK builds, 16 KB alignment, standalone JVM tests (24/24 AI protocol checks), API 30 and API 35 native smoke, release publication all passed.
+- API 35 log explicitly confirms split H.264/AAC sample preservation, multilingual Whisper model download, Indonesian speech recognition, ranking, queue MP4 export/re-export, and archive restore. API 30 and 35 headless native batch smoke includes accepted hook reorder and per-segment audio volume assertions.
+- [ARM64 prerelease with APK and SHA256SUMS](https://github.com/a-clowndev/Concat/releases/tag/android-addons-57a86bc28b1b-47648018406-1). CI preview signing key; installation over existing differently signed builds is not guaranteed. No physical S20 FE/S24 FE run was performed.
