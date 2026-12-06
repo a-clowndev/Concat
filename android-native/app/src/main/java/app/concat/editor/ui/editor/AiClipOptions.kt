@@ -75,6 +75,32 @@ internal fun OptionToggle(label: String, checked: Boolean, enabled: Boolean, cha
 }
 
 @Composable
+internal fun ContentPresetControls(options: BatchOptions, enabled: Boolean, change: (BatchOptions)->Unit) {
+    ClipOptionChoices("Content type", ContentPreset.entries.map { it.name to it.label }, options.contentPreset.name, enabled) {
+        val selected = ContentPreset.valueOf(it)
+        change(options.copy(contentPreset=selected,localSpeakers=selected.dialogue || options.localSpeakers))
+    }
+    Text(if(options.contentPreset == ContentPreset.AUTO) "Auto recommends a ranking focus from the transcript; it does not classify unseen footage."
+        else options.contentPreset.guidance.ifEmpty { "Your own moment strategy and production settings." }, color=ConcatColors.fgMuted)
+    OptionToggle("Speaker detection (offline · experimental)", options.localSpeakers, enabled) {
+        change(options.copy(localSpeakers=it,speakerCaptions=options.speakerCaptions && it))
+    }
+    if(options.localSpeakers) {
+        Text("Downloads about 46 MB of speaker models once. Unknown or overlapping voices may remain unlabeled.", color=ConcatColors.fgMuted)
+        ClipOptionChoices("Maximum speaker identities",listOf(2,3,4,6,8,16,32).map { it.toString() to if(it==16) "Auto (up to 16)" else it.toString() },
+            options.maxSpeakers.toString(),enabled) { change(options.copy(maxSpeakers=it.toInt())) }
+        OptionToggle("Label speakers in captions (when captions enabled)",options.speakerCaptions,enabled) {
+            change(options.copy(speakerCaptions=it))
+        }
+    }
+    if(options.contentPreset.dialogue && options.podcast == null) {
+        OptionToggle("Follow active speaker (experimental)",options.reframe=="dominant",enabled) {
+            change(options.copy(reframe=if(it) "dominant" else "fit"))
+        }
+    }
+}
+
+@Composable
 internal fun ClipRenderOptions(options: BatchOptions, enabled: Boolean, change: (BatchOptions) -> Unit, onGallery: () -> Unit, onStock: () -> Unit, previewSource: String? = null,
     previewTitle: String = "", previewCaption: String = "", previewOffset: Double = 0.0) {
     val app = LocalContext.current.applicationContext.concat

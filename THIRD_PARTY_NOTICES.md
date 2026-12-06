@@ -351,3 +351,17 @@ Okio 3.6.0 dependency for WebSocket transport. Both are Apache License 2.0
 (Copyright Square, Inc.); see
 https://github.com/square/okhttp/blob/parent-4.12.0/LICENSE.txt and
 https://github.com/square/okio/blob/3.6.0/LICENSE.
+
+### Optional local speaker analysis (Android)
+
+- **sherpa-onnx v2.0.3**, Apache-2.0, its official static-ONNX-Runtime Android AAR.
+  https://github.com/k2-fsa/sherpa-onnx/tree/v2.0.3
+- **ONNX Runtime**, MIT, included in the Sherpa binary.
+  https://github.com/microsoft/onnxruntime
+- **pyannote segmentation 3.0**, MIT, by the pyannote authors; ONNX export by
+  the Sherpa-ONNX project. https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0
+- **3D-Speaker ERes2Net Base**, Apache-2.0, by the 3D-Speaker authors; ONNX export by
+  Sherpa-ONNX. https://github.com/modelscope/3D-Speaker
+
+The AAR and both optional model weights are verified by SHA-256; model
+weights are downloaded on demand and are not included in the APK.

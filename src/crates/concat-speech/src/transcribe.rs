@@ -176,11 +176,8 @@ struct KnownModel {
     english_only: bool,
 }
 
-/// The models the settings panel offers, fastest first.
-///
-/// All from the official `ggerganov/whisper.cpp` conversions. Nothing bigger
-/// than `small`: `medium` is 1.5 GB and minutes-per-minute on CPU, which is
-/// the opposite of what this feature is for.
+/// Official Whisper.cpp GGML models. Keep existing mobile choices first;
+/// larger/legacy and additional quantized models are explicitly opt-in.
 const KNOWN_MODELS: &[KnownModel] = &[
     KnownModel {
         id: "tiny.en",
@@ -249,9 +246,201 @@ const KNOWN_MODELS: &[KnownModel] = &[
     KnownModel {
         id: "small",
         label: "Small (Multilingual)",
-        blurb: "Best quality offered, any language.",
+        blurb: "Higher accuracy than Base; any language.",
         approx_bytes: 487_601_967,
         sha256: "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+        english_only: false,
+    },
+    KnownModel {
+        id: "tiny-q8_0",
+        label: "Tiny (Multilingual Q8_0)",
+        blurb: "Optional quantized Whisper model; choose based on device performance.",
+        approx_bytes: 43_537_433,
+        sha256: "c2085835d3f50733e2ff6e4b41ae8a2b8d8110461e18821b09a15c40c42d1cca",
+        english_only: false,
+    },
+    KnownModel {
+        id: "tiny.en-q5_1",
+        label: "Tiny (English Q5_1)",
+        blurb: "Optional quantized Whisper model; choose based on device performance.",
+        approx_bytes: 32_166_155,
+        sha256: "c77c5766f1cef09b6b7d47f21b546cbddd4157886b3b5d6d4f709e91e66c7c2b",
+        english_only: true,
+    },
+    KnownModel {
+        id: "tiny.en-q8_0",
+        label: "Tiny (English Q8_0)",
+        blurb: "Optional quantized Whisper model; choose based on device performance.",
+        approx_bytes: 43_550_795,
+        sha256: "5bc2b3860aa151a4c6e7bb095e1fcce7cf12c7b020ca08dcec0c6d018bb7dd94",
+        english_only: true,
+    },
+    KnownModel {
+        id: "base-q8_0",
+        label: "Base (Multilingual Q8_0)",
+        blurb: "Optional quantized Whisper model; choose based on device performance.",
+        approx_bytes: 81_768_585,
+        sha256: "c577b9a86e7e048a0b7eada054f4dd79a56bbfa911fbdacf900ac5b567cbb7d9",
+        english_only: false,
+    },
+    KnownModel {
+        id: "base.en-q5_1",
+        label: "Base (English Q5_1)",
+        blurb: "Optional quantized Whisper model; choose based on device performance.",
+        approx_bytes: 59_721_011,
+        sha256: "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f",
+        english_only: true,
+    },
+    KnownModel {
+        id: "base.en-q8_0",
+        label: "Base (English Q8_0)",
+        blurb: "Optional quantized Whisper model; choose based on device performance.",
+        approx_bytes: 81_781_811,
+        sha256: "a4d4a0768075e13cfd7e19df3ae2dbc4a68d37d36a7dad45e8410c9a34f8c87e",
+        english_only: true,
+    },
+    KnownModel {
+        id: "small-q8_0",
+        label: "Small (Multilingual Q8_0)",
+        blurb: "Optional quantized Whisper model; choose based on device performance.",
+        approx_bytes: 264_464_607,
+        sha256: "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f",
+        english_only: false,
+    },
+    KnownModel {
+        id: "small.en-q5_1",
+        label: "Small (English Q5_1)",
+        blurb: "Optional quantized Whisper model; choose based on device performance.",
+        approx_bytes: 190_098_681,
+        sha256: "bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30",
+        english_only: true,
+    },
+    KnownModel {
+        id: "small.en-q8_0",
+        label: "Small (English Q8_0)",
+        blurb: "Optional quantized Whisper model; choose based on device performance.",
+        approx_bytes: 264_477_561,
+        sha256: "67a179f608ea6114bd3fdb9060e762b588a3fb3bd00c4387971be4d177958067",
+        english_only: true,
+    },
+    KnownModel {
+        id: "medium-q5_0",
+        label: "Medium (Multilingual Q5_0)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 539_212_467,
+        sha256: "19fea4b380c3a618ec4723c3eef2eb785ffba0d0538cf43f8f235e7b3b34220f",
+        english_only: false,
+    },
+    KnownModel {
+        id: "medium-q8_0",
+        label: "Medium (Multilingual Q8_0)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 823_369_779,
+        sha256: "42a1ffcbe4167d224232443396968db4d02d4e8e87e213d3ee2e03095dea6502",
+        english_only: false,
+    },
+    KnownModel {
+        id: "medium",
+        label: "Medium (Multilingual FP16)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 1_533_763_059,
+        sha256: "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
+        english_only: false,
+    },
+    KnownModel {
+        id: "medium.en-q5_0",
+        label: "Medium (English Q5_0)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 539_225_533,
+        sha256: "76733e26ad8fe1c7a5bf7531a9d41917b2adc0f20f2e4f5531688a8c6cd88eb0",
+        english_only: true,
+    },
+    KnownModel {
+        id: "medium.en-q8_0",
+        label: "Medium (English Q8_0)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 823_382_461,
+        sha256: "43fa2cd084de5a04399a896a9a7a786064e221365c01700cea4666005218f11c",
+        english_only: true,
+    },
+    KnownModel {
+        id: "medium.en",
+        label: "Medium (English FP16)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 1_533_774_781,
+        sha256: "cc37e93478338ec7700281a7ac30a10128929eb8f427dda2e865faa8f6da4356",
+        english_only: true,
+    },
+    KnownModel {
+        id: "large-v1",
+        label: "Large V1 (Multilingual FP16)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 3_094_623_691,
+        sha256: "7d99f41a10525d0206bddadd86760181fa920438b6b33237e3118ff6c83bb53d",
+        english_only: false,
+    },
+    KnownModel {
+        id: "large-v2-q5_0",
+        label: "Large V2 (Multilingual Q5_0)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 1_080_732_091,
+        sha256: "3a214837221e4530dbc1fe8d734f302af393eb30bd0ed046042ebf4baf70f6f2",
+        english_only: false,
+    },
+    KnownModel {
+        id: "large-v2-q8_0",
+        label: "Large V2 (Multilingual Q8_0)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 1_656_129_691,
+        sha256: "fef54e6d898246a65c8285bfa83bd1807e27fadf54d5d4e81754c47634737e8c",
+        english_only: false,
+    },
+    KnownModel {
+        id: "large-v2",
+        label: "Large V2 (Multilingual FP16)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 3_094_623_691,
+        sha256: "9a423fe4d40c82774b6af34115b8b935f34152246eb19e80e376071d3f999487",
+        english_only: false,
+    },
+    KnownModel {
+        id: "large-v3-q5_0",
+        label: "Large V3 (Multilingual Q5_0)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 1_081_140_203,
+        sha256: "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1",
+        english_only: false,
+    },
+    KnownModel {
+        id: "large-v3",
+        label: "Large V3 (Multilingual FP16)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 3_095_033_483,
+        sha256: "64d182b440b98d5203c4f9bd541544d84c605196c4f7b845dfa11fb23594d1e2",
+        english_only: false,
+    },
+    KnownModel {
+        id: "large-v3-turbo-q5_0",
+        label: "Large V3 Turbo (Multilingual Q5_0)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 574_041_195,
+        sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        english_only: false,
+    },
+    KnownModel {
+        id: "large-v3-turbo-q8_0",
+        label: "Large V3 Turbo (Multilingual Q8_0)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 874_188_075,
+        sha256: "317eb69c11673c9de1e1f0d459b253999804ec71ac4c23c17ecf5fbe24e259a1",
+        english_only: false,
+    },
+    KnownModel {
+        id: "large-v3-turbo",
+        label: "Large V3 Turbo (Multilingual FP16)",
+        blurb: "Experimental on phones; high RAM/CPU demand. Download only if needed.",
+        approx_bytes: 1_624_555_275,
+        sha256: "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
         english_only: false,
     },
 ];
@@ -273,10 +462,16 @@ const Q5_UPSTREAM_COMMIT: &str = "c521a4b02f422512d734391fdf08bb08c0862f68";
 
 /// Where the mirror was filled from, and the second place a download tries.
 fn model_upstream(id: &str) -> String {
-    let revision = if id.ends_with("-q5_1") {
-        Q5_UPSTREAM_COMMIT
-    } else {
-        UPSTREAM_COMMIT
+    let revision = match id {
+        "base-q8_0" | "base.en-q8_0" | "large-v2-q8_0" | "large-v3-turbo-q8_0" | "medium-q8_0" | "medium.en-q8_0" | "small-q8_0" | "small.en-q8_0" | "tiny-q8_0" => "0b364b566045a405be7225ee1e415a073e04da77",
+        "large-v3" | "large-v3-q5_0" => "362722b3fdcd2300b58a8286933ead1c48619667",
+        "large-v1" | "medium" | "medium.en" => "80da2d8bfee42b0e836fc3a9890373e5defc00a6",
+        "large-v3-turbo" | "large-v3-turbo-q5_0" => "98aa99a0a9db05ae2342309f5096248665f7cba3",
+        "large-v2" | "large-v2-q5_0" => "bf8b606c2fcd9173605cdf6bd2ac8a75a8141b6c",
+        "tiny.en-q8_0" => "d15393806e24a74f60827e23e986f0c10750b358",
+        "base.en-q5_1" | "medium-q5_0" | "medium.en-q5_0" | "small.en-q5_1" | "tiny.en-q5_1" => "f281eb45af861ab5e5297d23694b7d46e090c02c",
+        _ if id.ends_with("-q5_1") => Q5_UPSTREAM_COMMIT,
+        _ => UPSTREAM_COMMIT,
     };
     format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/{revision}/ggml-{id}.bin")
 }
@@ -2153,6 +2348,22 @@ mod tests {
         }
         assert!(LANGUAGES.iter().any(|(code, _)| *code == "id"));
         assert!(model_upstream("base.en").contains(UPSTREAM_COMMIT));
+    }
+
+    #[test]
+    fn official_whisper_catalogue_covers_all_ggml_families() {
+        assert_eq!(KNOWN_MODELS.len(), 33);
+        let ids: std::collections::HashSet<_> = KNOWN_MODELS.iter().map(|m| m.id).collect();
+        assert_eq!(ids.len(), KNOWN_MODELS.len());
+        for id in ["medium-q5_0", "medium.en-q5_0", "large-v1", "large-v2-q5_0",
+            "large-v3", "large-v3-q5_0", "large-v3-turbo-q5_0", "large-v3-turbo-q8_0"] {
+            let model = known(id).expect("official model must be downloadable");
+            assert_eq!(model.english_only, id.contains(".en"));
+            assert_eq!(model.sha256.len(), 64);
+            assert!(model.approx_bytes > 500_000_000);
+        }
+        assert_eq!(known("large-v3-turbo-q5_0").unwrap().approx_bytes, 574_041_195);
+        assert_eq!(known("medium-q5_0").unwrap().approx_bytes, 539_212_467);
     }
 
     #[test]

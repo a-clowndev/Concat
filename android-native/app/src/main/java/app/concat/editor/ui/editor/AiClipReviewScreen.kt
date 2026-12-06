@@ -268,6 +268,17 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
             }
         }
         if (queueRunning) Text(stringResource(R.string.phoneAiReview_queueActive), color = ConcatColors.fgMuted)
+        state.speechMetrics?.let { stats ->
+            val duration=state.source?.length ?: 0.0
+            if(duration>0) Text("Local ASR benchmark · ${stats.model}\n" +
+                "${"%.1f".format(stats.elapsedMs/1000.0)}s · ${"%.2f".format(stats.rtf(duration))} RTF · " +
+                "${stats.peakPssKb/1024} MiB sampled app PSS · thermal ${if(stats.thermal<0) "unknown" else stats.thermal.toString()}",
+                color=ConcatColors.fgMuted)
+        }
+        if(state.speakersAnalyzed) {
+            val count=state.lines.mapNotNull { it.speaker }.distinct().size
+            Text("Speaker analysis · $count attributed identities · unknown speech remains unlabeled",color=ConcatColors.fgMuted)
+        }
         if (state.running) {
             Text(state.stage, color = ConcatColors.fg)
             LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth())

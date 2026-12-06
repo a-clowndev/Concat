@@ -25,6 +25,7 @@ mkdir -p "$2"
     [[ ${DROP_P4:-0} == 1 ]] || echo "smoke: native multi-slot layout, exact source bindings, two-camera split and reopen passed"
     if [[ ${6:-} == --speech ]]; then
         echo "smoke: real multilingual Whisper model download, Indonesian ASR, ranking and queue export passed"
+        [[ ${DROP_SPEAKER:-0} == 1 ]] || echo "smoke: real local speaker inference and ASR metrics persisted"
         [[ ${DROP_BACKGROUND:-0} == 1 ]] || echo "smoke: editor background queue preserves selected source and concurrent native project edits"
         [[ ${DROP_MUX:-0} == 1 ]] || echo "smoke: Android H264/AAC split-track mux and sample preservation passed"
     fi
@@ -53,6 +54,9 @@ if DROP_PREVIEW=1 bash smoke-android-ci.sh 30 fake.apk; then
 fi
 if DROP_BACKGROUND=1 bash smoke-android-ci.sh 35 fake.apk; then
     echo "missing editor background marker was accepted" >&2; exit 1
+fi
+if DROP_SPEAKER=1 bash smoke-android-ci.sh 35 fake.apk; then
+    echo "missing speaker inference marker was accepted" >&2; exit 1
 fi
 if DROP_MUX=1 bash smoke-android-ci.sh 35 fake.apk; then
     echo "missing mux marker was accepted" >&2; exit 1

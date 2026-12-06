@@ -140,10 +140,11 @@ jobs:
         run: |
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          kotlinc android-native/app/src/main/java/app/concat/editor/ui/editor/{MomentFinder,AutoClipRanges,AutoClipReview,AutoClipDraft}.kt android-native/tests/{MomentFinderTest,AutoClipRangesTest,AutoClipReviewTest}.kt -include-runtime -d "$tmp/tests.jar"
+          kotlinc android-native/app/src/main/java/app/concat/editor/ui/editor/{MomentFinder,SpeakerAnalysis,AutoClipRanges,AutoClipReview,AutoClipDraft}.kt android-native/tests/{MomentFinderTest,AutoClipRangesTest,AutoClipReviewTest,SpeakerAnalysisTest}.kt -include-runtime -d "$tmp/tests.jar"
           java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.MomentFinderTestKt
           java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.AutoClipRangesTestKt
           java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.AutoClipReviewTestKt
+          java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.SpeakerAnalysisTestKt
       - name: AI provider protocol and quota tests
         run: |
           tmp=$(mktemp -d)
@@ -179,7 +180,7 @@ jobs:
           java -cp "$tmp/media-tests.jar:$cp" app.concat.editor.media.AddonMediaTestKt
           kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/api/Model.kt android-native/app/src/main/java/app/concat/editor/models/SpeechModelSelection.kt android-native/tests/SpeechModelSelectionTest.kt -include-runtime -d "$tmp/speech-tests.jar"
           java -cp "$tmp/speech-tests.jar:$cp" app.concat.editor.models.SpeechModelSelectionTestKt
-          kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/ui/editor/{MomentFinder,AutoClipRanges,AutoClipReview,AutoClipDraft,ClipDecorations,LocalTranscriptCache}.kt android-native/app/src/main/java/app/concat/editor/ai/jobs/ClipJobQueue.kt android-native/tests/{ClipJobQueueTest,ClipDecorationsTest,LocalTranscriptCacheTest}.kt -include-runtime -d "$tmp/queue-tests.jar"
+          kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/ui/editor/{MomentFinder,SpeakerAnalysis,AutoClipRanges,AutoClipReview,AutoClipDraft,ClipDecorations,LocalTranscriptCache}.kt android-native/app/src/main/java/app/concat/editor/ai/jobs/ClipJobQueue.kt android-native/tests/{ClipJobQueueTest,ClipDecorationsTest,LocalTranscriptCacheTest}.kt -include-runtime -d "$tmp/queue-tests.jar"
           java -cp "$tmp/queue-tests.jar:$cp" app.concat.editor.ai.jobs.ClipJobQueueTestKt
           java -cp "$tmp/queue-tests.jar:$cp" app.concat.editor.ui.editor.ClipDecorationsTestKt
           java -cp "$tmp/queue-tests.jar:$cp" app.concat.editor.ui.editor.LocalTranscriptCacheTestKt
@@ -278,6 +279,13 @@ jobs:
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ hashFiles('android-native/**/*.gradle.kts', 'android-native/gradle/**', 'android-native/gradle.properties') }}
           restore-keys: gradle-${{ runner.os }}-
+      - name: Fetch verified optional speaker engine
+        run: |
+          mkdir -p android-native/app/build/verified-deps
+          dest=android-native/app/build/verified-deps/sherpa-onnx-static-link-onnxruntime-2.0.3.aar
+          curl --fail --silent --show-error --location --retry 3 --connect-timeout 20 --max-time 180 \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-static-link-onnxruntime-2.0.3.aar -o "$dest"
+          echo "7744a3a8f08f017d59c2d8ed8d9b700345561f5abe9f4e06dc6eaef3a0b977b4  $dest" | sha256sum -c -
       - name: Build the APK
         run: |
           set -o pipefail

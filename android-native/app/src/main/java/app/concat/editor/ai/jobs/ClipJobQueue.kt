@@ -320,6 +320,8 @@ internal fun refreshQueueReview(previous: AutoClipState, config: ClipJobConfig):
     return previous.copy(
         running = false, stage = "", progress = 0f, error = null, quotaPaused = false,
         lines = if (speechChanged) emptyList() else previous.lines,
+        speakersAnalyzed = !speechChanged && previous.speakersAnalyzed,
+        speechMetrics = if (speechChanged) null else previous.speechMetrics,
         transcriptProvider = if (speechChanged) "" else previous.transcriptProvider,
         transcriptPlanJson = config.transcriptPlan,
         speechModel = if (speechChanged) modelExpected else previous.speechModel,

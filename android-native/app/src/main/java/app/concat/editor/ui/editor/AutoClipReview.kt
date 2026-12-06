@@ -122,6 +122,10 @@ internal data class BatchOptions(
     val sourceVolume: Int = 100,
     val nativeTemplate: NativeTemplatePlan? = null,
     val podcast: PodcastSplit? = null,
+    val contentPreset: ContentPreset = ContentPreset.AUTO,
+    val localSpeakers: Boolean = false,
+    val maxSpeakers: Int = 16,
+    val speakerCaptions: Boolean = false,
 ) {
     init {
         require(aspect in setOf("source", "portrait", "landscape", "square"))
@@ -132,6 +136,7 @@ internal data class BatchOptions(
         require(background in setOf("none", "blur", "color") && backgroundColor.matches(Regex("#[0-9A-Fa-f]{6}")))
         require(sourceVolume in 0..100)
         require(nativeTemplate == null || podcast == null)
+        require(maxSpeakers in 1..32)
     }
     val assets: List<String> get() = (listOf(broll).filter { it.isNotBlank() } + brollPaths).distinct()
     val managedAssets: List<String> get() = (assets + nativeTemplate?.assets.orEmpty() + listOfNotNull(podcast?.cameraPath).filter { it.isNotBlank() }).distinct()
@@ -145,7 +150,7 @@ internal data class BatchOptions(
 
     fun legacyCompatible() = aspect == "portrait" && reframe == "fit" && resolution == 0 && fps == 0 &&
         quality.isEmpty() && keywordHighlight && !autoEmoji && !hookZoom && brollPaths.isEmpty() &&
-        !autoBroll && !brollTransition && captionLayout == "style" && !stockBroll && background == "none" && sourceVolume == 100 && nativeTemplate == null && podcast == null
+        !autoBroll && !brollTransition && captionLayout == "style" && !stockBroll && background == "none" && sourceVolume == 100 && nativeTemplate == null && podcast == null && !speakerCaptions
 
     fun fingerprint(): String = java.security.MessageDigest.getInstance("SHA-256")
         .digest(listOf(captions, style, placement, title, watermark, zoom, broll, progress, emoji, fade,
@@ -154,6 +159,7 @@ internal data class BatchOptions(
             .let { if (stockBroll) it + "stock-broll-v1" else it }
             .let { if (background != "none" || sourceVolume != 100) it + listOf("quick-style-v1", background, backgroundColor, sourceVolume) else it }
             .let { if (nativeTemplate == null && podcast == null) it else it + listOf("native-layout-v1", nativeTemplate?.fingerprint().orEmpty(), podcast?.fingerprint().orEmpty()) }
+            .let { if (speakerCaptions) it + "speaker-labels-v1" else it }
             .joinToString("\u0000").toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 }
@@ -221,6 +227,8 @@ internal data class AutoClipState(
     val originProject: String = "",
     val sourceAssetPath: String = "",
     val sourceIdentity: SourceAssetIdentity? = null,
+    val speakersAnalyzed: Boolean = false,
+    val speechMetrics: SpeechRunMetrics? = null,
 ) {
     fun assetFile(project: String = originProject): File? = source?.let {
         File(sourceAssetPath.ifBlank { it.path }).let { file ->
@@ -417,9 +425,15 @@ internal class AutoClipReviewStore(
                 put("draft.$i.word.$j.line", word.line); put("draft.$i.word.$j.word", word.word); put("draft.$i.word.$j.text", text)
             }
         }
+        put("speakersAnalyzed", state.speakersAnalyzed)
+        state.speechMetrics?.let {
+            put("speechMetrics.elapsedMs", it.elapsedMs); put("speechMetrics.peakPssKb",it.peakPssKb)
+            put("speechMetrics.thermal",it.thermal); put("speechMetrics.model",it.model)
+        }
         put("lines", state.lines.size)
         state.lines.forEachIndexed { i, line ->
             put("line.$i.start", line.start); put("line.$i.end", line.end); put("line.$i.text", line.text)
+            line.speaker?.let { put("line.$i.speaker", it) }
             put("line.$i.words", line.words.size)
             line.words.forEachIndexed { j, word ->
                 val key = "line.$i.word.$j"
@@ -501,7 +515,8 @@ internal class AutoClipReviewStore(
                     require(it.start >= 0 && it.end >= it.start && it.end <= source.length + 0.001)
                 }
             }
-            SpeechLine(d("line.$i.start"), d("line.$i.end"), s("line.$i.text"), words).also {
+            SpeechLine(d("line.$i.start"), d("line.$i.end"), s("line.$i.text"), words,
+                p.getProperty("line.$i.speaker")?.toInt()?.also { require(it in 1..32) }).also {
                 require(it.start >= 0 && it.end >= it.start && it.end <= source.length + 0.001)
             }
         }
@@ -575,6 +590,10 @@ internal class AutoClipReviewStore(
             selected = selected, drafts = drafts,
             analysisId = p.getProperty("analysisId", ""), originProject = p.getProperty("originProject", ""),
             sourceAssetPath = p.getProperty("sourceAssetPath", ""),
+            speakersAnalyzed = p.getProperty("speakersAnalyzed", "false").toBooleanStrict(),
+            speechMetrics = p.getProperty("speechMetrics.elapsedMs")?.let {
+                SpeechRunMetrics(s("speechMetrics.model"),it.toLong(),s("speechMetrics.peakPssKb").toLong(),s("speechMetrics.thermal").toInt())
+            },
             sourceIdentity = p.getProperty("sourceIdentity.sha256")?.let {
                 SourceAssetIdentity(s("sourceIdentity.bytes").toLong(), it)
             }))

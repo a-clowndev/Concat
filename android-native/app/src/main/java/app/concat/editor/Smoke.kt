@@ -73,6 +73,12 @@ object Smoke {
                     check(transcribers.any { it.id == id && !it.englishOnly && it.sizeBytes == size }) { "Missing multilingual Q5_1 speech model: $id" }
                 }
                 check(transcribers.any { it.id == "tiny.en" && it.englishOnly })
+                check(transcribers.size >= 33 && transcribers.map { it.id }.distinct().size == transcribers.size)
+                mapOf("medium-q5_0" to 539212467L, "large-v3-turbo-q5_0" to 574041195L,
+                    "large-v3-q5_0" to 1081140203L, "large-v1" to 3094623691L).forEach { (id,size) ->
+                    check(transcribers.any { it.id==id && it.sizeBytes==size && !it.englishOnly }) { "Missing Whisper model $id" }
+                }
+                check(transcribers.any { it.id=="medium.en-q5_0" && it.englishOnly })
                 Log.i(TAG, "smoke: shared native multilingual Q5_1 model registry passed")
                 Log.i(TAG, "smoke: exporting ${clip.absolutePath}")
                 File(app.projectsDir, "smoke").deleteRecursively()
@@ -363,6 +369,10 @@ object Smoke {
                         val review = withContext(Dispatchers.IO) { AutoClipReviewStore.forProject(app.filesDir, result.project).load() }
                         check(review.language == "id" && review.speechModel == "tiny-q5_1")
                         check(review.lines.any { it.text.isNotBlank() } && review.candidates.isNotEmpty())
+                        check(review.speakersAnalyzed) { "Real speaker-analysis checkpoint was not saved" }
+                        check(review.speechMetrics?.model == "tiny-q5_1") { "Real ASR metrics were not saved" }
+                        // Synthesized single-voice speech is an execution fixture, not a diarization accuracy benchmark.
+                        Log.i(TAG, "smoke: real local speaker inference and ASR metrics persisted")
                         check(app.api.models().transcribers.any { it.id == "tiny-q5_1" && it.downloaded })
                         check(review.outputs.any { output ->
                             output.published.isNotBlank() && app.contentResolver.openFileDescriptor(android.net.Uri.parse(output.published), "r")

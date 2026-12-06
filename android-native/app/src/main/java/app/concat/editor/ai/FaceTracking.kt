@@ -235,7 +235,8 @@ private fun speakerAudioEnvelope(path: String, a: Double, b: Double, fps: Double
 }
 
 /** Automatic reframing uses shot-aware, audio-correlated mouth motion where available. */
-fun lacakWajahDominan(path: String, a: Double, b: Double, onProgress: (Int) -> Unit): FancamTrackResult {
+fun lacakWajahDominan(path: String, a: Double, b: Double, speakerAt: (Double)->Int? = { null },
+    onProgress: (Int) -> Unit): FancamTrackResult {
     require(a.isFinite() && b.isFinite() && a >= 0 && b > a && b-a <= 600.0)
     val fps = 6.0
     val times = (0..((b-a)*fps).toInt()).map { a + it/fps }.filter { it < b }
@@ -255,11 +256,11 @@ fun lacakWajahDominan(path: String, a: Double, b: Double, onProgress: (Int) -> U
         val frames = times.mapIndexed { i,t ->
             onProgress(20 + i*75/times.size)
             val bmp = faceFrame(mmr,t)
-            if (bmp == null) SpeakerFrame(t,emptyList()) else try {
+            if (bmp == null) SpeakerFrame(t,emptyList(),speakerHint=speakerAt(t)) else try {
                 val fingerprint = luminanceFingerprint(bmp)
                 val cut = previous?.let { isSceneCut(it,fingerprint) } ?: false
                 previous = fingerprint
-                SpeakerFrame(t,speakerFaces(det,bmp),cut)
+                SpeakerFrame(t,speakerFaces(det,bmp),cut,speakerAt(t))
             } finally { bmp.recycle() }
         }
         val camera = trackActiveSpeakers(frames,audio) { onProgress(95+it*5/100) }

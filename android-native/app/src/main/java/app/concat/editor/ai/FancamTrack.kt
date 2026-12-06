@@ -199,7 +199,8 @@ data class SpeakerFace(val box: FaceBox, val mouth: Double? = null) {
 }
 
 /** Scene cuts are inferred from frame luminance, never an identity/recognition service. */
-data class SpeakerFrame(val time: Double, val faces: List<SpeakerFace>, val cutBefore: Boolean = false)
+data class SpeakerFrame(val time: Double, val faces: List<SpeakerFace>, val cutBefore: Boolean = false,
+    val speakerHint: Int? = null)
 
 /** Mean luminance difference in a tiny frame fingerprint; reject an isolated noisy pixel. */
 internal fun isSceneCut(previous: IntArray, current: IntArray): Boolean {
@@ -290,6 +291,9 @@ fun trackActiveSpeakers(frames: List<SpeakerFrame>, audioRms: DoubleArray?,
         var pending: Int? = null
         var pendingSince = 0.0
         var firstVisible = true
+        // Audio-derived identities are source-local. Associate them with shot-local
+        // face tracks ONLY after repeated strong audiovisual evidence.
+        val speakerVotes = mutableMapOf<Int, MutableMap<Int, Int>>()
         // A fresh cut never carries a speaker identity into a different shot.
         if (start > 0) jumps += frames[start].time
         for (i in start until end) {
@@ -318,11 +322,23 @@ fun trackActiveSpeakers(frames: List<SpeakerFrame>, audioRms: DoubleArray?,
                 if (points.size < (hi-lo+1)/2) null else speechCorrelation(points)?.takeIf { it >= .30 }?.let { id to it }
             }.toMap()
             val likely = scores.entries.maxByOrNull { it.value }?.key
+            val hint = frames[i].speakerHint
+            if (hint != null && likely != null && scores.getValue(likely) >= .55 &&
+                scores.getValue(likely) - (scores.filterKeys { it != likely }.values.maxOrNull() ?: 0.0) >= .15) {
+                val votes = speakerVotes.getOrPut(hint) { mutableMapOf() }
+                votes[likely] = (votes[likely] ?: 0) + 1
+            }
+            val votes = hint?.let { speakerVotes[it] }.orEmpty().entries.sortedByDescending { it.value }
+            val confirmed = votes.firstOrNull()?.takeIf {
+                it.value >= 3 && it.value >= (votes.getOrNull(1)?.value ?: 0) + 2 &&
+                    it.key in visible && (likely == null || likely == it.key || scores.getValue(likely) < .55)
+            }?.key
             val current = chosen?.let { visible[it]?.face?.box }
             val best = visible.getValue(dominant).face.box
             // Keep the current visible speaker under ambiguous or silent evidence.
             // Only a distinctly better correlation or dominant face merits a switch.
             val target = when {
+                confirmed != null -> confirmed
                 likely != null && (chosen == likely || current == null ||
                     scores.getValue(likely) > (chosen?.let { scores[it] } ?: .0) + .12) -> likely
                 current == null -> dominant

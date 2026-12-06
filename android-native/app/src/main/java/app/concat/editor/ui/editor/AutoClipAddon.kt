@@ -25,6 +25,7 @@ import androidx.compose.ui.res.stringResource
 import app.concat.editor.R
 import app.concat.editor.models.chooseAutoClipModel
 import app.concat.editor.models.supportsAutoClipLanguage
+import app.concat.editor.models.whisperMemoryPreflight
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.lifecycle.AndroidViewModel
@@ -113,6 +114,38 @@ internal class AutoClipViewModel(application: Application, private val path: Str
     private var batchExporting = false
     private var localCacheKey: String? = null
     private var remotePcm: File? = null
+    private var speechWatch: Job? = null
+    private var speechStarted = 0L
+    private var peakPssKb = 0L
+    private var thermalPeak = -1
+
+    private fun startSpeechMetrics() {
+        speechWatch?.cancel()
+        speechStarted=android.os.SystemClock.elapsedRealtime()
+        peakPssKb=0; thermalPeak=-1
+        speechWatch=viewModelScope.launch {
+            while(true) {
+                val (pss,thermal)=withContext(Dispatchers.IO) {
+                    val memory=android.os.Debug.getPss().coerceAtLeast(0L)
+                    val heat=if(android.os.Build.VERSION.SDK_INT>=29) runCatching {
+                        getApplication<Application>().getSystemService(android.os.PowerManager::class.java).currentThermalStatus
+                    }.getOrDefault(-1) else -1
+                    memory to heat
+                }
+                peakPssKb=maxOf(peakPssKb,pss)
+                thermalPeak=maxOf(thermalPeak,thermal.coerceIn(-1,6))
+                kotlinx.coroutines.delay(1000)
+            }
+        }
+    }
+
+    private fun stopSpeechMetrics(complete: Boolean): SpeechRunMetrics? {
+        speechWatch?.cancel(); speechWatch=null
+        val started=speechStarted
+        speechStarted=0
+        return if(complete && started>0) SpeechRunMetrics(state.value.speechModel,
+            (android.os.SystemClock.elapsedRealtime()-started).coerceAtLeast(1),peakPssKb,thermalPeak) else null
+    }
 
     init {
         viewModelScope.launch {
@@ -170,6 +203,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
     }
 
     private fun completeTranscript(lines: List<SpeechLine>, provider: String) {
+        val metrics=stopSpeechMetrics(provider=="Local speech" && lines.isNotEmpty())
         if (provider == "Local speech") {
             val key = localCacheKey
             val source = state.value.source
@@ -182,7 +216,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         afterTranscript = null
         val advance = continuation != null && lines.isNotEmpty()
         state.update { it.copy(running = advance, stage = if (advance) "Preparing ranking" else "",
-            lines = lines, transcriptProvider = provider, error = if (lines.isEmpty()) "No speech found." else null) }
+            lines = lines, transcriptProvider = provider, speechMetrics=metrics, error = if (lines.isEmpty()) "No speech found." else null) }
         viewModelScope.launch {
             try {
                 checkpoint()
@@ -211,6 +245,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                 completeTranscript(lines, "Local speech")
             }
             "captions.failed" -> {
+                stopSpeechMetrics(false)
                 tracker.stop()
                 afterTranscript = null
                 state.update { it.copy(running = false, error = if (value.wasCancelled()) "Transcription cancelled. Start a new analysis to try again." else value.errorMessage("Transcription failed.")) }
@@ -312,8 +347,14 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         localCacheKey = key
         val cached = withContext(Dispatchers.IO) { app.transcriptCache.load(key) }
         if (cached != null) { completeTranscript(cached, "Local speech · cached"); return }
+        val manager=getApplication<Application>().getSystemService(android.app.ActivityManager::class.java)
+        val memory=android.app.ActivityManager.MemoryInfo().apply { manager.getMemoryInfo(this) }
+        require(whisperMemoryPreflight(available,memory.availMem)) {
+            "Not enough available RAM for ${available.label}. Close other apps or choose a smaller Whisper model."
+        }
         state.update { it.copy(stage = "Transcribing") }
         tracker.expect()
+        startSpeechMetrics()
         withContext(NonCancellable) {
             tracker.start(api.captionsTranscribe(path, source.clip, snapshot.speechModel,
                 snapshot.language.takeUnless { it == "auto" }))
@@ -422,6 +463,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                 }
                 completeTranscript(result.value, provider)
             } catch (e: CancellationException) {
+                stopSpeechMetrics(false)
                 afterTranscript = null
                 val job = tracker.job
                 tracker.stop()
@@ -429,6 +471,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                 state.update { it.copy(running = false, error = "Transcription cancelled. Resume to retry.") }
                 throw e
             } catch (e: Exception) {
+                stopSpeechMetrics(false)
                 afterTranscript = null
                 tracker.stop()
                 state.update { it.copy(running = false, error = AiDiagnostics.describe(e), quotaPaused = e is AiQuotaPaused) }
@@ -467,21 +510,57 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         state.update { it.copy(running = true, stage = "Ranking moments", progress = 0f, error = null, quotaPaused = false) }
         remoteJob = viewModelScope.launch {
             try {
+                val options = before.jobOptions ?: defaultClipOptions()
+                val rankedLines = if (options.localSpeakers && !before.speakersAnalyzed) {
+                    val work = withContext(Dispatchers.IO) {
+                        workRoot.mkdirs()
+                        java.nio.file.Files.createTempDirectory(workRoot.toPath(), "speaker-").toFile()
+                    }
+                    try {
+                        val spans = LocalSpeakerDiarization.analyze(File(app.filesDir,"speaker-models"),
+                            File(work,"window.pcm"),source.length,options.maxSpeakers,decode = { start, length, output ->
+                                // captionsAudioChunk is bounded to 60 seconds. Assemble a
+                                // larger inference window without estimating sample positions.
+                                val samples = kotlin.math.round(length*16000).toLong()
+                                val startSample = kotlin.math.round(start*16000).toLong()
+                                val chunk = File(work,"audio.pcm")
+                                output.outputStream().buffered().use { out ->
+                                    var at = 0L
+                                    while(at < samples) {
+                                        currentCoroutineContext().ensureActive()
+                                        check(source.matches(api.get(path))) { "Source changed during speaker analysis." }
+                                        val n = minOf(60L*16000,samples-at)
+                                        api.captionsAudioChunk(path,source.clip,(startSample+at).toDouble()/16000,
+                                            n.toDouble()/16000,chunk.absolutePath)
+                                        check(chunk.length()==n*4) { "Incomplete audio for speaker analysis." }
+                                        chunk.inputStream().use { it.copyTo(out) }
+                                        at += n
+                                    }
+                                }
+                            },progress = { stage, fraction -> state.update { it.copy(stage=stage,progress=fraction) } })
+                        val attributed = withContext(Dispatchers.Default) { attributeSpeakers(before.lines,spans) }
+                        state.update { it.copy(lines=attributed,speakersAnalyzed=true,stage="Ranking moments",progress=0f) }
+                        checkpoint()
+                        attributed
+                    } finally { withContext(NonCancellable+Dispatchers.IO) { work.deleteRecursively() } }
+                } else before.lines
+                val preset = if(options.contentPreset == ContentPreset.AUTO) recommendContentPreset(rankedLines)
+                    else options.contentPreset
                 val plan = before.momentPlanJson.takeIf { it.isNotBlank() }?.let { AiPlan.fromJson(it) } ?: ai.plan(AiTask.MOMENT)
                 val result = withContext(AiWaitContext { stage -> state.update { it.copy(stage = stage) } }) {
                     runAiPlan(plan, "Local",
-                        local = { withContext(Dispatchers.Default) { findMoments(before.lines, source.length, target, count, plan.strategy.minSeconds,
-                            plan.strategy.maxSeconds, plan.strategy.minScore, plan.strategy.weights.takeIf { plan.strategy.active }) } },
+                        local = { withContext(Dispatchers.Default) { findMoments(rankedLines, source.length, target, count, plan.strategy.minSeconds,
+                            plan.strategy.maxSeconds, plan.strategy.minScore, plan.strategy.weights.takeIf { plan.strategy.active },preset) } },
                         onAttempt = { label -> state.update { it.copy(stage = label, progress = 0f) } },
                         remote = { route ->
-                            val lines = before.lines.filter { it.text.isNotBlank() }
+                            val lines = rankedLines.filter { it.text.isNotBlank() }
                             require(lines.isNotEmpty() && lines.all { it.start.isFinite() && it.end.isFinite() &&
                                 it.start >= 0 && it.end >= it.start && it.end <= source.length + 0.001 } &&
                                 lines.zipWithNext().all { (a,b) -> b.start >= a.start && b.end >= a.end }) {
                                 "Invalid transcript timing; transcribe again."
                             }
-                            AiEngine.moments(route, ai.key(route), lines.map { Kata(it.text, it.start, it.end) },
-                                target, plan.customPrompt, count, plan.strategy) { progress ->
+                            AiEngine.moments(route, ai.key(route), lines.map { Kata(it.withSpeakerLabel(), it.start, it.end) },
+                                target, plan.customPrompt, count, plan.strategy, preset.guidance) { progress ->
                                 state.update { it.copy(progress = progress / 100f) }
                             }.map { MomentCandidate(it.a, it.b, it.teks, it.skor, it.judul, it.alasan, it.postCaption, it.hashtags, it.editAdvice, it.opening, it.closing, it.cutMiddle, it.hookReorder) }
                                 .filter { it.end <= source.length + 0.001 }
@@ -496,7 +575,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             } == true) draft else draft.copy(editChoice = "none")
                     },
                     selected = it.selected?.intersect(ids) ?: ids, target = target, limit = count,
-                    error = if (result.value.isEmpty()) noMomentsMessage(before.lines, source.length, target, plan.strategy.minSeconds,
+                    error = if (result.value.isEmpty()) noMomentsMessage(rankedLines, source.length, target, plan.strategy.minSeconds,
                         plan.strategy.maxSeconds, plan.strategy.minScore, result.source == "Local") else null) }
                 checkpoint()
                 if (continueBatch) onRanked?.invoke(result.value)
@@ -583,11 +662,15 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         }
     }
 
-    private fun segmentsFor(review: AutoClipState, clip: Clip, id: MomentId? = null, highlight: Boolean = true): List<CaptionSegment> {
+    private fun segmentsFor(review: AutoClipState, clip: Clip, id: MomentId? = null, highlight: Boolean = true,
+        speakerLabels: Boolean = review.jobOptions?.speakerCaptions == true): List<CaptionSegment> {
         val source = requireNotNull(review.source)
         return captionWindow(correctedLines(review.lines, id?.let { review.drafts[it] }), clip.sourceStart - source.offset, clip.duration).map { line ->
-            CaptionSegment(line.start, line.end, line.text, JSONArray().apply {
-                line.words.forEach { word ->
+            // Native caption resplitting preserves an untimed-text segment.
+            // Do not manufacture a word timestamp for the speaker label.
+            val labeled = speakerLabels && line.speaker != null
+            CaptionSegment(line.start, line.end, if(labeled) line.withSpeakerLabel() else line.text, JSONArray().apply {
+                if (!labeled) line.words.forEach { word ->
                     put(JSONObject().put("start", word.start).put("end", word.end)
                         .put("text", word.text).put("keyword", highlight && (word.keyword || isClipKeyword(word.text))))
                 }
@@ -738,7 +821,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                     if (externalOwner?.startsWith("queue-") == true) app.clipQueue.markRendering(created)
                                 }
                                 if (options.captions) for (clip in native.primary) {
-                                    val timed = segmentsFor(review, clip, range.id, options.keywordHighlight)
+                                    val timed = segmentsFor(review, clip, range.id, options.keywordHighlight, options.speakerCaptions)
                                     if (timed.isNotEmpty()) api.captionsPlace(native.path, clip.id, timed, options.placement,
                                         "medium", options.style, captionLayout(options.captionLayout))
                                 }
@@ -858,7 +941,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                 }
                             }
                             if (options.captions) for (clip in clips) {
-                                val timed = segmentsFor(review, clip, range.id, options.keywordHighlight)
+                                val timed = segmentsFor(review, clip, range.id, options.keywordHighlight, options.speakerCaptions)
                                 if (timed.isNotEmpty()) output = api.captionsPlace(created, clip.id, timed, options.placement, "medium", options.style, captionLayout(options.captionLayout))
                             }
                             val decoration = mutableListOf<JSONObject>()
@@ -905,7 +988,12 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                         faceKeys = withContext(Dispatchers.IO) {
                                             val start = clip.sourceStart
                                             val end = start + clip.duration
-                                            val result = if (options.reframe == "dominant") lacakWajahDominan(file.absolutePath, start, end) {
+                                            val hints = corrected.mapNotNull { line -> line.speaker?.let { id ->
+                                                if(line.end>line.start && line.end+source.offset>start && line.start+source.offset<end)
+                                                    SpeakerSpan(line.start+source.offset,line.end+source.offset,id) else null
+                                            } }
+                                            val result = if (options.reframe == "dominant") lacakWajahDominan(file.absolutePath, start, end,
+                                                speakerAt = { t -> speakerFor(maxOf(start,t-.08),minOf(end,t+.08),hints) }) {
                                                 if (batchCancel) throw CancellationException("Batch paused")
                                             } else {
                                             var config: FancamConfig? = null
@@ -1341,6 +1429,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                         Text(clip.name.ifBlank { "Video" } + " · " + timecode(clip.duration, view?.fps ?: 30.0))
                     }
                 }
+                ContentPresetControls(render, !busy, ::changeRender)
                 PlanPicker(stringResource(R.string.phoneAiClip_speechProvider), defaultTranscript, transcriptPlan, !busy) { transcriptPlan = it }
                 PlanPicker(stringResource(R.string.phoneAiClip_momentRankingProvider), defaultMoment, momentPlan, !busy) { momentPlan = it.copy(customPrompt = momentPlan.customPrompt, strategy = momentPlan.strategy) }
                 MomentStrategyControls(momentPlan, !busy) { momentPlan = it }

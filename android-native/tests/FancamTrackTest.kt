@@ -97,6 +97,17 @@ fun main() {
     val transient = trackActiveSpeakers(dualSpeakerFrames(transient = 61..62),rms)
     check(transient.jumpTimes.isEmpty()) { "Brief reaction hijacked speaker: ${transient.jumpTimes}" }
     println("PASS sustained speaker switch, hysteresis, and immediate camera jump without interpolating across room")
+    val hinted = trackActiveSpeakers(dualSpeakerFrames(switchAt=61).mapIndexed { i, frame ->
+        frame.copy(speakerHint=if(i<61) 1 else 2)
+    }, rms)
+    near(hinted.at(2.0).x,smallTalker.cx)
+    near(hinted.at(18.0).x,largeListener.cx)
+    check(hinted.jumpTimes.size==1)
+    val hintWithoutMouth = trackActiveSpeakers(dualSpeakerFrames().map {
+        it.copy(speakerHint=1,faces=it.faces.map { face -> face.copy(mouth=null) })
+    }, rms)
+    near(hintWithoutMouth.at(10.0).x,largeListener.cx)
+    println("PASS speaker identities supplement strong mouth/audio evidence; labels alone do not identify a face")
 
     val oldShot = box(.22)
     val nextShot = box(.8)

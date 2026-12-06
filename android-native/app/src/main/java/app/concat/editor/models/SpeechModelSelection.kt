@@ -7,6 +7,13 @@ import app.concat.editor.api.ModelInfo
 internal fun ModelInfo.supportsAutoClipLanguage(language: String?): Boolean =
     !englishOnly || language == "en"
 
+/** Conservative preflight for optional heavyweight GGML weights. Not a guarantee
+ * of successful allocation; the smaller models keep their existing behavior. */
+internal fun whisperMemoryPreflight(model: ModelInfo, availableBytes: Long): Boolean {
+    if (model.sizeBytes < 500_000_000L || availableBytes <= 0) return true
+    return availableBytes >= model.sizeBytes + maxOf(400_000_000L, model.sizeBytes / 2)
+}
+
 internal fun chooseAutoClipModel(models: List<ModelInfo>, selected: String?, language: String?): String? {
     val available = models.filter { it.downloaded && it.supportsAutoClipLanguage(language) }
     if (available.any { it.id == selected }) return selected

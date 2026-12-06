@@ -23,6 +23,8 @@ internal fun BatchOptions.write(p: Properties, key: String) {
         }
     }
     podcast?.let { put("podcast.exists", true); put("podcast.camera", it.cameraPath); put("podcast.offset", it.offset) }
+    put("contentPreset", contentPreset.name); put("localSpeakers", localSpeakers)
+    put("maxSpeakers", maxSpeakers); put("speakerCaptions", speakerCaptions)
     put("assets", brollPaths.size)
     brollPaths.forEachIndexed { i, path -> put("asset.$i", path) }
 }
@@ -45,7 +47,8 @@ internal fun readBatchOptions(p: Properties, key: String): BatchOptions {
         b("keywordHighlight", true), b("autoEmoji"), b("hookZoom"),
         List(n("assets").also { require(it in 0..10) }) { v("asset.$it").also { path -> require(path.isNotBlank()) } },
         b("autoBroll"), b("brollTransition"), v("captionLayout", "style"), b("stockBroll"),
-        v("background", "none"), v("backgroundColor", "#101114"), n("sourceVolume", 100), template, podcast)
+        v("background", "none"), v("backgroundColor", "#101114"), n("sourceVolume", 100), template, podcast,
+        ContentPreset.valueOf(v("contentPreset", "AUTO")), b("localSpeakers"), n("maxSpeakers", 16), b("speakerCaptions"))
 }
 
 /** Correct a source word or segment within its original timing bounds. */
@@ -94,7 +97,7 @@ internal fun correctedLines(lines: List<SpeechLine>, draft: MomentDraft?): List<
                 val text = draft.corrections[CaptionEditKey(i, j)] ?: return@flatMapIndexed listOf(word)
                 splitCorrectedWord(word, text)
             }
-            if (words.isEmpty()) null else SpeechLine(words.first().start, words.last().end, words.joinToString(" ") { it.text }, words)
+            if (words.isEmpty()) null else SpeechLine(words.first().start, words.last().end, words.joinToString(" ") { it.text }, words, line.speaker)
         }
     }
 }
@@ -173,6 +176,8 @@ internal fun BatchOptions.forTemplate(): BatchOptions = copy(broll = "", brollPa
     nativeTemplate = nativeTemplate?.withoutAssets(), podcast = podcast?.copy(cameraPath = ""))
 internal fun BatchOptions.applyTemplate(template: BatchOptions): BatchOptions =
     template.copy(broll = broll, brollPaths = brollPaths, stockBroll = stockBroll, export = export,
+        contentPreset = contentPreset, localSpeakers = localSpeakers, maxSpeakers = maxSpeakers,
+        speakerCaptions = speakerCaptions,
         nativeTemplate = template.nativeTemplate?.let { incoming ->
             incoming.copy(slots = incoming.slots.map { slot ->
                 if (slot.asset.isNotBlank()) slot else slot.copy(asset = nativeTemplate?.takeIf { it.digest == incoming.digest }

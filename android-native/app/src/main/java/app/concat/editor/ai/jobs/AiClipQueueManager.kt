@@ -245,7 +245,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
         val local = AiPlan().json().toString()
         val job = ClipQueueJob(ClipJobInput(ClipInputKind.LINK, "https://example.invalid/speech.mp4", "Indonesian speech fixture"),
             ClipJobConfig("tiny-q5_1", "id", 15.0, 1, true, local, local,
-                defaultClipOptions().copy(export = true, resolution = 480, fps = 24)),
+                defaultClipOptions().copy(export = true, resolution = 480, fps = 24, localSpeakers = true)),
             localFile = source.absolutePath)
         requireNotNull(repository).add(listOf(job))
         start()

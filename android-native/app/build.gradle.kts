@@ -1,3 +1,9 @@
+import java.io.File
+import java.net.URI
+import java.security.MessageDigest
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -78,6 +84,37 @@ android {
     }
 }
 
+// Sherpa's static-ORT AAR avoids colliding with any ONNX Runtime used by the native editor.
+val speakerAar = layout.buildDirectory.file("verified-deps/sherpa-onnx-static-link-onnxruntime-2.0.3.aar")
+val speakerAarSha = "7744a3a8f08f017d59c2d8ed8d9b700345561f5abe9f4e06dc6eaef3a0b977b4"
+val prepareSpeakerAar = tasks.register("prepareSpeakerAar") {
+    outputs.file(speakerAar)
+    inputs.property("sha256", speakerAarSha)
+    doLast {
+        val target = speakerAar.get().asFile
+        target.parentFile.mkdirs()
+        fun digest(file: File): String {
+            val md = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(65536)
+                while (true) { val n = input.read(buffer); if (n < 0) break; md.update(buffer, 0, n) }
+            }
+            return md.digest().joinToString("") { "%02x".format(it) }
+        }
+        if (!target.isFile || digest(target) != speakerAarSha) {
+            val tmp = File(target.parentFile, target.name + ".part")
+            try {
+                val connection = URI("https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-static-link-onnxruntime-2.0.3.aar").toURL().openConnection()
+                connection.connectTimeout = 15000
+                connection.readTimeout = 60000
+                connection.getInputStream().use { input -> tmp.outputStream().use { input.copyTo(it) } }
+                check(digest(tmp) == speakerAarSha) { "Sherpa AAR checksum mismatch" }
+                Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            } finally { tmp.delete() }
+        }
+    }
+}
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
@@ -92,6 +129,7 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.15.0@aar")
     implementation("com.google.mlkit:face-detection:16.1.7")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation(files(speakerAar).builtBy(prepareSpeakerAar))
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
     // Separate HTTPS tracks are merged with Android MediaMuxer. Do not ship the
     // wrapper FFmpeg archive: it includes several incompatible 4-KiB WebP ELFs.

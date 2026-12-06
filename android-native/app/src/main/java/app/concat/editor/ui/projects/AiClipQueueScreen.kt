@@ -403,6 +403,7 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
                         }
                     }
                     Text(stringResource(R.string.aiClipQueue_source_first_hour), color = ConcatColors.fgMuted)
+                    ContentPresetControls(options, !loadingAssets) { options = it }
                     TextButton(onClick = { advancedSetup = !advancedSetup }) { Text(if (advancedSetup) "Hide advanced settings" else "Advanced settings") }
                     if (advancedSetup) {
                     PlanPicker(stringResource(R.string.phoneAiClip_speechProvider), defaultT, transcript, true) { transcript = it; if (it.remote && language !in listOf(null, "id", "en")) language = null }
