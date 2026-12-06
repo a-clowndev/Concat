@@ -70,7 +70,7 @@ on:
   # Every push to main, so main is known to build for phones; a push that
   # changes only words for people to read builds nothing.
   push:
-    branches: [main]
+    branches: [main, integration/main-multi-klip-addons]
     paths-ignore:
       - "**.md"
       - "docs/**"
@@ -124,6 +124,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
+      - name: Fancam tracking geometry tests
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          kotlinc android-native/app/src/main/java/app/concat/editor/ai/FancamTrack.kt android-native/tests/FancamTrackTest.kt -include-runtime -d "$tmp/tests.jar"
+          java -cp "$tmp/tests.jar" app.concat.editor.ai.FancamTrackTestKt
       - name: Read the version
         id: version
         run: |
