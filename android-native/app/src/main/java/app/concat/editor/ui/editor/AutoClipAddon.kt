@@ -55,6 +55,7 @@ internal data class AutoClipState(
     val progress: Float = 0f,
     val lines: List<SpeechLine> = emptyList(),
     val candidates: List<MomentCandidate> = emptyList(),
+    val appended: Set<MomentCandidate> = emptySet(),
     val error: String? = null,
 )
 
@@ -124,8 +125,13 @@ internal class AutoClipViewModel(application: Application, private val path: Str
     fun reset() { if (!state.value.running) state.value = AutoClipState() }
 
     fun append(editor: EditorViewModel, chosen: List<MomentCandidate>, done: (String?) -> Unit) {
-        val source = state.value.source ?: return
-        if (chosen.isEmpty()) return
+        val review = state.value
+        val source = review.source
+        if (source == null || chosen.isEmpty() ||
+            chosen.any { it !in review.candidates || it in review.appended }) {
+            done("Pick moments that have not been added.")
+            return
+        }
         editor.edit("Auto Clip") {
             try {
                 val view = api.get(path)
@@ -137,6 +143,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                     .put("ranges", JSONArray().apply { ranges.forEach { (start, len) -> put(JSONArray().put(start).put(len)) } })
                 val result = api.apply(path, command)
                 api.save(path)
+                state.update { it.copy(appended = it.appended + chosen) }
                 done(null)
                 result
             } catch (e: CancellationException) { throw e }
@@ -158,7 +165,9 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
     var language by remember { mutableStateOf<String?>(null) }
     var target by remember { mutableDoubleStateOf(30.0) }
     var count by remember { mutableIntStateOf(3) }
-    var checked by remember(state.candidates) { mutableStateOf(state.candidates.indices.toSet()) }
+    val available = state.candidates.indices.filter { state.candidates[it] !in state.appended }
+    var checked by remember(state.candidates) { mutableStateOf(available.toSet()) }
+    val selected = available.filter { it in checked }
     var applying by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(Unit) { store.refresh() }
@@ -230,29 +239,34 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(1, 3, 6).forEach { limit ->
                                 TextButton(
-                                    onClick = { checked = state.candidates.indices.take(limit).toSet() },
-                                    enabled = !busy && state.candidates.size >= limit,
+                                    onClick = { checked = available.take(limit).toSet() },
+                                    enabled = !busy && available.size >= limit,
                                 ) { Text("Top $limit") }
                             }
                         }
                     }
                     state.candidates.forEachIndexed { index, moment ->
+                        val appended = moment in state.appended
                         Row {
-                            Checkbox(index in checked, { value -> checked = if (value) checked + index else checked - index }, enabled = !busy)
+                            Checkbox(
+                                checked = !appended && index in checked,
+                                onCheckedChange = { value -> checked = if (value) checked + index else checked - index },
+                                enabled = !busy && !appended,
+                            )
                             Column(Modifier.weight(1f)) {
                                 Text("%.1f–%.1f s · Local rank %d".format(moment.start, moment.end, moment.score))
+                                if (appended) Text("Added to timeline")
                                 Text(moment.text.take(200))
                             }
                         }
                     }
                     if (state.candidates.isNotEmpty()) Button(onClick = {
                         applying = true
-                        model.append(editor, checked.sorted().map { state.candidates[it] }) { failure ->
+                        model.append(editor, selected.map { state.candidates[it] }) { failure ->
                             applying = false
                             error = failure
-                            if (failure == null) { model.reset(); close() }
                         }
-                    }, enabled = !busy && checked.isNotEmpty() && view?.let { state.source?.matches(it) } == true,
+                    }, enabled = !busy && selected.isNotEmpty() && view?.let { state.source?.matches(it) } == true,
                         modifier = Modifier.fillMaxWidth()) { Text("Append selected to timeline") }
                     OutlinedButton(onClick = { model.reset(); error = null }, enabled = !busy) { Text("New analysis") }
                 }
