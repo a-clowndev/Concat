@@ -2,6 +2,7 @@
 package app.concat.editor.ui.editor
 
 import android.app.Application
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -208,12 +209,32 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                 } else {
                     if (state.lines.isNotEmpty()) {
                         Text("Target duration")
-                        Row { listOf(15.0, 30.0, 45.0, 60.0).forEach { seconds ->
-                            FilterChip(target == seconds, { target = seconds }, label = { Text(seconds.toInt().toString() + "s") })
-                        } }
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            listOf(15, 30, 45, 60, 90).forEach { seconds ->
+                                FilterChip(
+                                    selected = target == seconds.toDouble(),
+                                    onClick = { target = seconds.toDouble() },
+                                    label = { Text("${seconds}s") },
+                                    enabled = !busy,
+                                )
+                            }
+                        }
                         Text("Maximum clips: $count")
                         Slider(count.toFloat(), { count = it.toInt() }, valueRange = 1f..6f, steps = 4)
                         Button(onClick = { model.rank(target, count) }, enabled = !busy) { Text("Find moments") }
+                    }
+                    if (state.candidates.isNotEmpty()) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(1, 3, 6).forEach { limit ->
+                                TextButton(
+                                    onClick = { checked = state.candidates.indices.take(limit).toSet() },
+                                    enabled = !busy && state.candidates.size >= limit,
+                                ) { Text("Top $limit") }
+                            }
+                        }
                     }
                     state.candidates.forEachIndexed { index, moment ->
                         Row {

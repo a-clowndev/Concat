@@ -12,5 +12,13 @@ fun main() {
     check(runCatching { findMoments(listOf(SpeechLine(0.0, 81.0, "outside")), 80.0) }.isFailure)
     check(runCatching { findMoments(listOf(SpeechLine(10.0, 12.0, "late"), SpeechLine(1.0, 2.0, "early")), 80.0) }.isFailure)
     check(runCatching { findMoments(listOf(SpeechLine(Double.NaN, 12.0, "bad")), 80.0) }.isFailure)
-    println("Moment finder: 9 checks passed")
+    val longSpeech = listOf(
+        SpeechLine(0.0, 30.0, "Why start here?"),
+        SpeechLine(30.0, 60.0, "The first answer explains the question."),
+        SpeechLine(60.0, 90.0, "The conclusion finishes the answer."),
+        SpeechLine(90.0, 120.0, "Another topic begins here."),
+    )
+    val longMoment = findMoments(longSpeech, 120.0, 90.0, 1).single()
+    check(longMoment.start == 0.0 && longMoment.end == 90.0)
+    println("Moment finder: 10 checks passed")
 }
