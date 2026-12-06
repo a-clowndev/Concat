@@ -23,6 +23,8 @@ import org.json.JSONObject
 
 private fun utterance(text:String,start:String,end:String) = JSONObject().put("serverContent",JSONObject()
     .put("inputTranscription",JSONObject().put("text",text).put("startOffset",start).put("endOffset",end)))
+private fun untimed(text:String) = JSONObject().put("serverContent",JSONObject()
+    .put("inputTranscription",JSONObject().put("text",text)))
 private fun preview(text:String,end:String) = JSONObject().put("serverContent",JSONObject()
     .put("interimInputTranscription",JSONObject().put("text",text).put("endOffset",end)))
 private fun complete()=JSONObject("""{"serverContent":{"turnComplete":true,"interactionStatus":"IDLE"}}""")
@@ -77,34 +79,36 @@ fun main():Unit=runBlocking {
     var tests=0
     fun pass(name:String){tests++;println("PASS $name")}
     fun rejected(f:()->Unit){check(runCatching(f).exceptionOrNull() is AiProblem)}
-    val collector=LiveUtterances(540.0,20.0)
-    collector.accept(preview("wrong interim","5.1s"),false)
-    collector.accept(complete(),false)
-    check(!collector.ended);rejected{collector.finish()}
-    collector.accept(utterance("Halo dunia","2.3s","5.1s"),false)
-    collector.accept(complete(),true)
-    collector.accept(utterance("Kalimat kedua","6s","7s"),true)
-    collector.accept(utterance("Kalimat kedua","6s","7s"),true)
-    check(collector.finish()==listOf(Kata("Halo dunia",542.3,545.1),Kata("Kalimat kedua",546.0,547.0)))
-    pass("source-relative utterance offsets, speculative text ignored, prior turn not completion, late final, exact duplicate")
+    val collector=LiveTurn(540.0,12.0,0.0)
+    check(collector.accept(preview("wrong interim","5.1s"),false)==null)
+    check(collector.accept(complete(),false)==null)
+    check(collector.accept(complete(),true)==null)
+    check(collector.accept(untimed("Halo dunia"),true)==listOf(Kata("Halo dunia",540.0,552.0)))
+    rejected{collector.accept(untimed("unexpected duplicate"),true)}
+    check(LiveTurn(552.0,12.0,12.0).accept(utterance("native","13s","15.1s"),true)==
+        listOf(Kata("native",553.0,555.1)))
+    check(LiveTurn(552.0,12.0,12.0).accept(utterance("relative","1s","3.1s"),true)==
+        listOf(Kata("relative",553.0,555.1)))
+    check(LiveTurn(542.0,12.0,2.0).accept(utterance("ambiguous","3s","5s"),true)==
+        listOf(Kata("ambiguous",542.0,554.0)))
+    val missingStart=JSONObject().put("serverContent",JSONObject().put("inputTranscription",
+        JSONObject().put("text","start optional").put("endOffset","3s")))
+    check(LiveTurn(0.0,12.0,0.0).accept(missingStart,true)==listOf(Kata("start optional",0.0,12.0)))
+    pass("reported missing offsets use bounded source activity; unambiguous native offsets retained; no interim or turnComplete commit")
     for(bad in listOf(
-        JSONObject("""{"serverContent":{"inputTranscription":{"text":"missing"}}}"""),
         utterance("invalid","19s","12.5s"),utterance("past end","1s","21s"),
         utterance("zero","2s","2s"),utterance("bad syntax","1m","2s"))) {
-        rejected{LiveUtterances(0.0,20.0).accept(bad,true)}
+        rejected{LiveTurn(0.0,20.0,0.0).accept(bad,true)}
     }
-    val pending=LiveUtterances(0.0,20.0)
-    pending.accept(utterance("first","1s","2s"),false)
-    pending.accept(preview("unconfirmed","4s"),true)
-    pending.accept(complete(),true)
-    rejected{pending.finish()}
-    val overlap=LiveUtterances(0.0,20.0)
-    overlap.accept(utterance("first","1s","3s"),false)
-    overlap.accept(utterance("second","2s","4s"),true)
-    overlap.accept(complete(),true)
-    rejected{overlap.finish()}
-    val empty=LiveUtterances(0.0,20.0);empty.accept(complete(),true);rejected{empty.finish()}
-    pass("missing, inverted, zero, out-of-range, unconfirmed, overlapping and empty results fail closed")
+    rejected{LiveTurn(0.0,12.0,0.0).accept(untimed("premature"),false)}
+    rejected{LiveTurn(0.0,12.0,0.0).accept(JSONObject("""{"serverContent":{"inputTranscription":{}}}"""),true)}
+    rejected{LiveTurn(36.0,12.0,36.0).accept(JSONObject().put("serverContent",JSONObject().put("inputTranscription",JSONObject().put("text","stale").put("endOffset","20s"))),true)}
+    val pending=LiveTurn(0.0,12.0,0.0)
+    check(pending.accept(preview("unconfirmed","4s"),true)==null)
+    check(pending.accept(complete(),true)==null)
+    rejected{pending.accept(untimed(""),true)}
+    check(LiveTurn(0.0,12.0,0.0).accept(untimed(""),true)==emptyList<Kata>())
+    pass("invalid, premature, unconfirmed text fails closed; empty finalized activity represents no speech")
     val raw=ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN).putFloat(1f).putFloat(-1f).putFloat(.5f).putFloat(Float.NaN).array()
     val samples=ByteBuffer.wrap(GeminiLive.pcm16(raw,raw.size)).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
     check(List(4){samples.get().toInt()}==listOf(32767,-32767,16383,0))
@@ -126,7 +130,9 @@ fun main():Unit=runBlocking {
                     check(setup.getString("model")=="models/gemini-3.5-transcribe-live")
                     check(setup.getJSONObject("inputAudioTranscription").getString("mode")=="VERBATIM")
                     check(setup.getJSONObject("inputAudioTranscription").getJSONArray("languageCodes").getString(0)=="id-ID")
+                    check(setup.getJSONObject("realtimeInputConfig").getJSONObject("automaticActivityDetection").getBoolean("disabled"))
                     ws.send(JSONObject("""{"setupComplete":{}}"""),binary=true)
+                    check(ws.json().getJSONObject("realtimeInput").has("activityStart"))
                     var frames=0
                     for(size in listOf(3200,3200,1600)) {
                         val audio=ws.json().getJSONObject("realtimeInput").getJSONObject("audio")
@@ -137,15 +143,14 @@ fun main():Unit=runBlocking {
                             check(ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN).short==32767.toShort())
                             ws.send(preview("not final","0.1s"))
                             ws.send(complete()) // earlier turn does not finalize the session
-                            ws.send(utterance("first","0.01s","0.1s"))
                         }
                         frames++
                     }
-                    check(ws.json().getJSONObject("realtimeInput").getBoolean("audioStreamEnd"))
+                    check(ws.json().getJSONObject("realtimeInput").has("activityEnd"))
                     ws.send(preview("second tentative","0.22s"))
-                    ws.send(complete())
+                    ws.send(complete()) // irrelevant; actual final text is the acknowledgement
                     Thread.sleep(100)
-                    ws.send(utterance("second final","0.15s","0.22s"),binary=true)
+                    ws.send(untimed("real Google-style final"),binary=true)
                     val (code,bytes)=ws.read();check(code==8);ws.write(8,bytes)
                 }
             }
@@ -154,9 +159,62 @@ fun main():Unit=runBlocking {
                 pcm,0,4000,"id",client,{sent+=it},pace={delay(5)})
             peer.get(10,TimeUnit.SECONDS)
             check(sent==listOf(1600,3200,4000))
-            check(words==listOf(Kata("first",0.01,0.1),Kata("second final",0.15,0.22)))
+            check(words==LiveSession(4000,listOf(Kata("real Google-style final",0.0,.25))))
         }
-        pass("actual loopback WebSocket setup, 100ms chunks, exact PCM, binary/text events, EOS and delayed final")
+        pass("actual loopback WebSocket: manual activity, 100ms exact PCM, binary/text events, missing offsets and delayed final")
+        val multiple=dir.resolve("multiple.pcm")
+        val turn=GeminiLive.TURN_SAMPLES
+        RandomAccessFile(multiple,"rw").use { out ->
+            out.setLength((2L*turn+32000)*4)
+            val loud=ByteBuffer.allocate(turn*4).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(turn){loud.putFloat(.1f)}
+            out.write(loud.array())
+            out.seek(2L*turn*4)
+            out.write(loud.array(),0,32000*4)
+        }
+        ServerSocket(0,1,InetAddress.getByName("127.0.0.1")).use { server ->
+            val peer=pool.submit {
+                server.accept().use { socket ->
+                    socket.soTimeout=8000
+                    val ws=handshake(DataInputStream(BufferedInputStream(socket.getInputStream())),
+                        DataOutputStream(BufferedOutputStream(socket.getOutputStream())))
+                    check(ws.json().has("setup"));ws.send(JSONObject("""{"setupComplete":{}}"""))
+                    for((i,frames) in listOf(turn/1600,20).withIndex()) {
+                        check(ws.json().getJSONObject("realtimeInput").has("activityStart"))
+                        repeat(frames) { check(ws.json().getJSONObject("realtimeInput").has("audio")) }
+                        check(ws.json().getJSONObject("realtimeInput").has("activityEnd"))
+                        ws.send(untimed("turn ${i+1}"))  // no turnComplete, no offsets
+                    }
+                    val (code,bytes)=ws.read();check(code==8);ws.write(8,bytes)
+                }
+            }
+            val words=GeminiLive.exchange(Request.Builder().url("http://127.0.0.1:${server.localPort}/live").build(),
+                multiple,0,2*turn+32000,"id",client,{},pace={delay(1)})
+            peer.get(10,TimeUnit.SECONDS)
+            check(words==LiveSession(2*turn+32000,listOf(Kata("turn 1",0.0,12.0),Kata("turn 2",24.0,26.0)))) { words }
+        }
+        pass("two explicitly finalized turns share one WebSocket; digital silence preserves source offsets")
+        ServerSocket(0,1,InetAddress.getByName("127.0.0.1")).use { server ->
+            val peer=pool.submit {
+                server.accept().use { socket ->
+                    socket.soTimeout=8000
+                    val ws=handshake(DataInputStream(BufferedInputStream(socket.getInputStream())),
+                        DataOutputStream(BufferedOutputStream(socket.getOutputStream())))
+                    check(ws.json().has("setup"));ws.send(JSONObject("""{"setupComplete":{}}"""))
+                    check(ws.json().getJSONObject("realtimeInput").has("activityStart"))
+                    repeat(turn/1600) { check(ws.json().getJSONObject("realtimeInput").has("audio")) }
+                    check(ws.json().getJSONObject("realtimeInput").has("activityEnd"))
+                    ws.send(untimed("confirmed before rollover"))
+                    val (code,bytes)=ws.read();check(code==8);ws.write(8,bytes)
+                }
+            }
+            val session=GeminiLive.exchange(Request.Builder().url("http://127.0.0.1:${server.localPort}/live").build(),
+                multiple,0,2*turn+32000,"id",client,{},pace={delay(1)},wallBudgetMs=25_000)
+            peer.get(10,TimeUnit.SECONDS)
+            check(session==LiveSession(turn,listOf(Kata("confirmed before rollover",0.0,12.0))))
+        }
+        pass("actual WebSocket wall clock budget closes only after confirmed activity, no phantom progress")
+
         val route=AiRoute(label="Live",protocol=AiProtocol.GEMINI,baseUrl=AiProtocol.GEMINI.defaultUrl,model=AiRoute.GEMINI_LIVE_TRANSCRIBE_MODEL)
         check(AiRateLimits.defaults(route)==AiRateLimits(0,20000,0))
         val disconnected=ServerSocket(0,2,InetAddress.getByName("127.0.0.1"))
@@ -168,13 +226,14 @@ fun main():Unit=runBlocking {
                         val ws=handshake(DataInputStream(BufferedInputStream(socket.getInputStream())),
                             DataOutputStream(BufferedOutputStream(socket.getOutputStream())))
                         check(ws.json().has("setup"));ws.send(JSONObject("""{"setupComplete":{}}"""))
+                        check(ws.json().getJSONObject("realtimeInput").has("activityStart"))
                         if(attempt==0){
                             check(ws.json().getJSONObject("realtimeInput").has("audio"))
                             ws.write(8,ByteBuffer.allocate(2).putShort(1011.toShort()).array())
                         } else {
                             repeat(3){check(ws.json().getJSONObject("realtimeInput").has("audio"))}
-                            check(ws.json().getJSONObject("realtimeInput").getBoolean("audioStreamEnd"))
-                            ws.send(utterance("recovered","0.01s","0.2s"));ws.send(complete())
+                            check(ws.json().getJSONObject("realtimeInput").has("activityEnd"))
+                            ws.send(utterance("recovered","0.01s","0.2s"))
                             val (code,bytes)=ws.read();check(code==8);ws.write(8,bytes)
                         }
                     }
@@ -228,17 +287,37 @@ fun main():Unit=runBlocking {
             GeminiLive.windows(route,large,"id",resumeDir,{}) { offset,count,sent ->
                 windows+=offset to count
                 if(offset==max.toLong())throw AiQuotaPaused("simulated pause")
-                sent(count);phrase(offset,count)
+                sent(count);LiveSession(count,phrase(offset,count))
             }
         }.exceptionOrNull()
         check(pause is AiQuotaPaused)
         check(JSONObject(resumeDir.listFiles()!!.single().readText()).getLong("offset")==max.toLong())
         val result=GeminiLive.windows(route,large,"id",resumeDir,{}) { offset,count,sent ->
-            windows+=offset to count;sent(count);phrase(offset,count)
+            windows+=offset to count;sent(count);LiveSession(count,phrase(offset,count))
         }
         check(windows==listOf(0L to max,max.toLong() to max,max.toLong() to max,2L*max to 7*16000))
         check(result.map{it.a}==listOf(.1,540.1,1080.1))
         pass("9-minute cap, second-session pause, durable checkpoint, exact 540/1080-second offsets")
+        val partialDir=dir.resolve("partial")
+        val partialOffsets=mutableListOf<Long>()
+        val partialPause=runCatching {
+            GeminiLive.windows(route,multiple,"id",partialDir,{}) { offset,count,_ ->
+                partialOffsets+=offset
+                if(offset!=0L) throw AiQuotaPaused("pause after early rollover")
+                check(count==2*turn+32000)
+                LiveSession(turn,listOf(Kata("first chunk",0.0,12.0)))
+            }
+        }
+        check(partialPause.exceptionOrNull() is AiQuotaPaused)
+        val partialResult=GeminiLive.windows(route,multiple,"id",partialDir,{}) { offset,count,_ ->
+            partialOffsets+=offset
+            check(offset==turn.toLong() && count==turn+32000)
+            LiveSession(count,listOf(Kata("remaining speech",24.0,26.0)))
+        }
+        check(partialOffsets==listOf(0L,turn.toLong(),turn.toLong()))
+        check(partialResult==listOf(Kata("first chunk",0.0,12.0),Kata("remaining speech",24.0,26.0)))
+        pass("early rollover checkpoints only consumed samples, quota pause resumes exact remaining source")
+
         val boundary=dir.resolve("boundary.pcm")
         RandomAccessFile(boundary,"rw").use{f->
             f.setLength(10L*16000*4);f.seek(7L*16000*4)
@@ -252,6 +331,6 @@ fun main():Unit=runBlocking {
         client.dispatcher.executorService.shutdownNow();client.connectionPool.evictAll()
         pool.shutdownNow();dir.deleteRecursively()
     }
-    check(tests==8)
-    println("$tests/8 Gemini Live tests passed")
+    check(tests==11)
+    println("$tests/11 Gemini Live tests passed")
 }

@@ -450,7 +450,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                     return@launch
                 }
                 val provider = result.source + when {
-                    result.route?.isGeminiLiveTranscribe == true -> " (experimental · utterance timing)"
+                    result.route?.isGeminiLiveTranscribe == true -> " (experimental · estimated segment timing)"
                     result.route?.isGeminiEstimatedTiming == true -> " (estimated timing)"
                     else -> ""
                 }
