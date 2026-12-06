@@ -54,16 +54,19 @@ class ConcatApi(val engine: EngineBridge) {
         (request(method("project.list")) as? JSONArray)?.objects()?.map(ProjectInfo::from) ?: emptyList()
 
     /** Makes a project folder named after [name] under [location], opens it and says where it is. */
-    suspend fun createProject(location: String, name: String, width: Int, height: Int, fps: Int): String {
+    suspend fun createProject(location: String, name: String, width: Int, height: Int, fps: Int): String =
+        createProject(location, name, width, height, fps.toLong(), 1)
+
+    suspend fun createProject(location: String, name: String, width: Int, height: Int, rateNum: Long, rateDen: Long): String {
         request(
             method("project.create")
                 .put("location", location)
                 .put("name", name)
-                .put("video", JSONObject().put("width", width).put("height", height).put("rateNum", fps).put("rateDen", 1)),
+                .put("video", JSONObject().put("width", width).put("height", height).put("rateNum", rateNum).put("rateDen", rateDen)),
         )
         // The reply is the editor view, which names no folder; recents put
         // the new project first.
-        return listProjects().firstOrNull()?.path ?: throw ApiException("failed", "the new project is not in recents")
+        return listProjects().firstOrNull { it.name == name }?.path ?: throw ApiException("failed", "the new project is not in recents")
     }
 
     suspend fun open(path: String) = view(method("project.open").put("path", path))

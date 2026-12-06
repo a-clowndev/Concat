@@ -31,6 +31,7 @@ class ConcatApplication : Application() {
     val engineFailure: Throwable? get() = engine.exceptionOrNull()
 
     val api: ConcatApi by lazy { ConcatApi(engine.getOrThrow()) }
+    val analysis by lazy { app.concat.editor.ai.jobs.AnalysisForeground(this) }
     val aiSettings: AiSettings by lazy { AiSettings(this) }
     val exports: ExportManager by lazy { ExportManager(this, api, scope) }
     val models: ModelStore by lazy { ModelStore(this, api, scope) }

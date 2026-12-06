@@ -257,6 +257,8 @@ fun ProjectsScreen(
     onOpen: (path: String, tool: String?) -> Unit,
     onSettings: () -> Unit = {},
     model: ProjectsViewModel = viewModel(),
+    sharedLink: String? = null,
+    onShareDismissed: () -> Unit = {},
 ) {
     val ui by model.ui.collectAsStateWithLifecycle()
     var query by rememberSaveable { mutableStateOf("") }
@@ -266,6 +268,7 @@ fun ProjectsScreen(
     var renaming by remember { mutableStateOf<ProjectInfo?>(null) }
     var deleting by remember { mutableStateOf<ProjectInfo?>(null) }
     LaunchedEffect(Unit) { model.reload() }
+    LaunchedEffect(sharedLink) { if (sharedLink != null) creating = "url" }
     val shown = ui.projects.filter { query.isBlank() || it.info.name.contains(query.trim(), ignoreCase = true) }
 
     LazyVerticalGrid(
@@ -292,6 +295,13 @@ fun ProjectsScreen(
                 QuickAction(ConcatIcons.Rows, stringResource(R.string.mediaPane_autoCaptions), Modifier.weight(1f)) { creating = "captions" }
                 QuickAction(ConcatIcons.Waveform, stringResource(R.string.speech_textToSpeech), Modifier.weight(1f)) { creating = "speech" }
                 QuickAction(ConcatIcons.Slot, stringResource(R.string.mediaPane_templates), Modifier.weight(1f)) { templates = true }
+            }
+        }
+        item(span = { GridItemSpan(maxLineSpan) }) {
+            Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+                QuickAction(ConcatIcons.Sparkle, "Auto Clip", Modifier.weight(1f)) { creating = "autoclip" }
+                QuickAction(ConcatIcons.Frame, "Fancam", Modifier.weight(1f)) { creating = "fancam" }
+                QuickAction(ConcatIcons.Link, "Import link", Modifier.weight(1f)) { creating = "url" }
             }
         }
         item(span = { GridItemSpan(maxLineSpan) }) {
@@ -334,7 +344,8 @@ fun ProjectsScreen(
 
     creating?.let { tool ->
         NewProjectDialog(
-            onDismiss = { creating = null },
+            onDismiss = { creating = null; if (tool == "url") onShareDismissed() },
+            forcePortrait = tool == "fancam",
             onCreate = { name, aspect ->
                 creating = null
                 model.create(name, aspect) { path -> onOpen(path, tool.ifEmpty { null }) }
@@ -525,7 +536,7 @@ private fun openedLabel(openedAt: Long): String {
 }
 
 @Composable
-private fun NewProjectDialog(onDismiss: () -> Unit, onCreate: (String, Aspect) -> Unit) {
+private fun NewProjectDialog(onDismiss: () -> Unit, forcePortrait: Boolean = false, onCreate: (String, Aspect) -> Unit) {
     // A name of its own by default: a second "Untitled" would be refused as a folder that exists.
     val initial = stringResource(R.string.phoneProjects_defaultName, SimpleDateFormat("MMM d HH.mm", Locale.getDefault()).format(Date()))
     val untitled = stringResource(R.string.phoneProjects_untitled)
@@ -539,7 +550,7 @@ private fun NewProjectDialog(onDismiss: () -> Unit, onCreate: (String, Aspect) -
             Column(verticalArrangement = Arrangement.spacedBy(Spacing.md)) {
                 OutlinedTextField(value = name, onValueChange = { name = it }, singleLine = true, label = { Text(stringResource(R.string.common_name)) })
                 Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
-                    for (option in Aspect.entries) {
+                    for (option in if (forcePortrait) listOf(Aspect.Portrait) else Aspect.entries) {
                         ChoiceChip(option.label, selected = aspect == option, onClick = { aspect = option })
                     }
                 }

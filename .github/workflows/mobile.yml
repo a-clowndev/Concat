@@ -149,6 +149,8 @@ jobs:
           kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/ai/providers/{AiConfig,AiHttp,AiDiagnostics,AiEngine,AiRateGate,AiTypes}.kt android-native/tests/{AiEngineTest,AiRateTest}.kt -include-runtime -d "$tmp/tests.jar"
           java -cp "$tmp/tests.jar:$cp" app.concat.editor.ai.providers.AiEngineTestKt
           java -cp "$tmp/tests.jar:$cp" app.concat.editor.ai.providers.AiRateTestKt
+          kotlinc -cp "$cp" android-native/app/src/main/java/app/concat/editor/media/{DirectMediaDownload,PixabayStock}.kt android-native/tests/AddonMediaTest.kt -include-runtime -d "$tmp/media-tests.jar"
+          java -cp "$tmp/media-tests.jar:$cp" app.concat.editor.media.AddonMediaTestKt
       - name: Read the version
         id: version
         run: |

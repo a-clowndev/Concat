@@ -52,7 +52,7 @@ internal fun FancamAddon(editor: EditorViewModel, view: ProjectView, clip: Clip,
         onDispose { bitmap?.recycle() }
     }
 
-    fun detect() {
+    fun detect(auto: Boolean = false) {
         if (!eligible || file == null || busy) return
         frame = null
         faceIndex = -1
@@ -61,7 +61,24 @@ internal fun FancamAddon(editor: EditorViewModel, view: ProjectView, clip: Clip,
         val at = time
         job = scope.launch {
             try {
-                frame = withContext(Dispatchers.IO) { pilihFrameFancam(file.absolutePath, at) }
+                val result = withContext(Dispatchers.IO) {
+                    val positions = if (auto) (listOf(at) + listOf(0.2, 0.5, 0.8).map {
+                        (clip.sourceStart + clip.duration * it).coerceAtMost(end - 0.001)
+                    }).distinct() else listOf(at)
+                    var picked: Pair<Double, FancamPickerFrame>? = null
+                    for (position in positions) {
+                        currentCoroutineContext().ensureActive()
+                        val sample = pilihFrameFancam(file.absolutePath, position)
+                        picked = position to sample
+                        if (sample.faces.isNotEmpty() || position == positions.last()) break
+                        sample.bitmap.recycle()
+                        picked = null
+                    }
+                    checkNotNull(picked)
+                }
+                time = result.first
+                frame = result.second
+                if (auto) faceIndex = primaryFaceIndex(result.second.faces)
                 if (frame?.faces.isNullOrEmpty()) error = "No face detected. Choose another frame."
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { error = e.message ?: "Face detection failed." }
@@ -134,7 +151,11 @@ internal fun FancamAddon(editor: EditorViewModel, view: ProjectView, clip: Clip,
                     time = it.toDouble(); frame = null; faceIndex = -1
                 }, valueRange = clip.sourceStart.toFloat()..(end - 0.001).toFloat(), enabled = !busy)
                 Text("%.2f s".format(time))
-                OutlinedButton(onClick = ::detect, enabled = !busy) { Text("Detect faces") }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedButton(onClick = { detect() }, enabled = !busy) { Text("Detect faces") }
+                    OutlinedButton(onClick = { detect(auto = true) }, enabled = !busy) { Text("Auto reframe") }
+                }
+                Text("Auto reframe suggests the largest centered face. Review the subject before applying.", color = ConcatColors.fgMuted)
                 frame?.let { sample ->
                     BoxWithConstraints(Modifier.fillMaxWidth().aspectRatio(sample.bitmap.width.toFloat() / sample.bitmap.height)) {
                         Image(sample.bitmap.asImageBitmap(), "Choose face", Modifier.fillMaxSize(), contentScale = ContentScale.FillBounds)

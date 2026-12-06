@@ -4,6 +4,7 @@
 package app.concat.editor
 
 import android.content.Context
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -29,6 +30,21 @@ import kotlinx.coroutines.launch
 
 /** Three screens: the projects, the editor on one of them, and settings. */
 class MainActivity : ComponentActivity() {
+    private var incomingLink by mutableStateOf<String?>(null)
+
+    private fun acceptShare(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND || intent.type != "text/plain") return
+        // Sharing opens a review prompt; it cannot start a project or a download by itself.
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+        val uri = runCatching { app.concat.editor.media.DirectMediaDownload.validate(text) }.getOrNull()
+        if (uri != null) incomingLink = uri.toString()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        acceptShare(intent)
+    }
     override fun attachBaseContext(newBase: Context) = super.attachBaseContext(AppLanguage.wrap(newBase))
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -38,6 +54,7 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) acceptShare(intent)
         // For a run driven over adb: --es open <project folder> [--es tool captions|speech]
         val opening = intent.getStringExtra("open")
         val openingTool = intent.getStringExtra("tool")
@@ -77,12 +94,15 @@ class MainActivity : ComponentActivity() {
                             open = project
                         },
                         onSettings = { settings = true },
+                        sharedLink = incomingLink,
+                        onShareDismissed = { incomingLink = null },
                     )
                 } else {
                     EditorScreen(path, session, onClosed = {
                         open = null
                         tool = null
-                    }, startTool = tool)
+                    }, startTool = tool, incomingLink = incomingLink,
+                        onLinkConsumed = { incomingLink = null })
                 }
             }
         }

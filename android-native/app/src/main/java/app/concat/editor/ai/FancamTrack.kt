@@ -18,6 +18,12 @@ data class FaceBox(val x: Double, val y: Double, val width: Double, val height: 
     val area get() = width * height
 }
 
+/** Deterministic primary subject suggestion: large, centered face. Not active-speaker detection. */
+fun primaryFaceIndex(faces: List<FaceBox>): Int = faces.indices.maxByOrNull { index ->
+    val face = faces[index]
+    face.area / (1.0 + 2.0 * kotlin.math.hypot(face.cx - 0.5, face.cy - 0.5))
+} ?: -1
+
 data class FancamConfig(val time: Double, val face: FaceBox, val zoom: Double = 1.25) {
     init { require(time.isFinite() && time >= 0 && zoom.isFinite() && zoom in 1.0..2.0) }
     fun inside(start: Double, end: Double) = time >= start && time < end

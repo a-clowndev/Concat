@@ -735,6 +735,21 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
      * imported one by one in the order picked, then laid down as one run:
      * pictures after the last picture, sound at the playhead.
      */
+    /** A completed, app-owned link download enters the same media bin and native timeline. */
+    internal fun importDownloaded(file: File) {
+        change("Import link") {
+            require(file.isFile && file.length() > 0)
+            val imported = api.import(path, file.absolutePath)
+            val id = imported.createdId ?: imported.media.firstOrNull {
+                it.path == file.absolutePath || File(it.path).name == file.name
+            }?.id ?: error("Could not identify imported media.")
+            val audio = file.extension.lowercase() in setOf("mp3", "wav", "m4a", "aac", "ogg", "flac")
+            val after = apply(Commands.addClipsInSequence(listOf(id), if (audio) _ui.value.position else imported.pictureEnd))
+            api.save(path)
+            after
+        }
+    }
+
     fun import(uris: List<Uri>, audio: Boolean) {
         if (uris.isEmpty()) return
         change(t(R.string.mediaPane_import)) {
@@ -787,6 +802,8 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
             }
         }
     }
+
+    internal suspend fun copyAddonMedia(uri: Uri): File = withContext(Dispatchers.IO) { copyIn(uri) }
 
     private fun copyIn(uri: Uri): File {
         val resolver = getApplication<Application>().contentResolver

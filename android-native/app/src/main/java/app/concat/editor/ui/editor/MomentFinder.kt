@@ -3,7 +3,27 @@ package app.concat.editor.ui.editor
 
 import kotlin.math.abs
 
-internal data class SpeechLine(val start: Double, val end: Double, val text: String)
+internal data class TimedSpeechWord(val start: Double, val end: Double, val text: String, val keyword: Boolean = false)
+internal data class SpeechLine(val start: Double, val end: Double, val text: String, val words: List<TimedSpeechWord> = emptyList())
+
+/** Keep only complete audible words/untimed segments; never invent time or text for a cut. */
+internal fun captionWindow(lines: List<SpeechLine>, from: Double, duration: Double): List<SpeechLine> {
+    require(from.isFinite() && duration.isFinite() && from >= 0 && duration > 0)
+    val to = from + duration
+    return lines.mapNotNull { line ->
+        if (line.words.isNotEmpty()) {
+            val words = line.words.filter { word ->
+                word.text.isNotBlank() && word.start.isFinite() && word.end.isFinite() &&
+                    word.start >= from && word.end <= to && word.end > word.start
+            }.map { it.copy(start = it.start - from, end = it.end - from) }
+            if (words.isEmpty()) null else SpeechLine(words.first().start, words.last().end,
+                words.joinToString(" ") { it.text.trim() }, words)
+        } else {
+            line.takeIf { it.text.isNotBlank() && it.start >= from && it.end <= to && it.end > it.start }
+                ?.copy(start = line.start - from, end = line.end - from)
+        }
+    }
+}
 internal data class MomentCandidate(val start: Double, val end: Double, val text: String, val score: Int, val title: String = "", val reason: String = "")
 
 /** Local ranking adapted from Klip Multi AI. Boundaries are actual ASR segment times, never fabricated word times. */

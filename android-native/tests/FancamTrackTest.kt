@@ -6,6 +6,10 @@ private fun box(x: Double, y: Double = 0.4, w: Double = 0.1, h: Double = 0.15) =
 private fun near(a: Double,b: Double,tol: Double=1e-6) = check(abs(a-b)<tol) { "$a != $b" }
 
 fun main() {
+    check(primaryFaceIndex(emptyList()) == -1)
+    check(primaryFaceIndex(listOf(box(0.2), box(0.5))) == 1)
+    check(primaryFaceIndex(listOf(box(0.2,w=0.3,h=0.3), box(0.5))) == 0)
+    println("PASS automatic primary subject: empty, central and size priority")
     val frames = (0..12).map { i -> FaceFrame(i/6.0,listOf(box(0.25+i*0.022,0.37+i*0.015),box(0.85))) }
     val selected=FancamConfig(1.0,frames[6].faces[0])
     val path=trackFancam(frames,selected)

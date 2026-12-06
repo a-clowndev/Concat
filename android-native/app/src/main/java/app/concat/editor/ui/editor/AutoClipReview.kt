@@ -97,6 +97,11 @@ internal fun recoverMomentAppend(source: AutoClipSource, pending: List<PlannedMo
     return AppendRecovery.Applied(pending.zip(matches).associate { (p, c) -> p.id to c.single().id })
 }
 
+internal data class MomentOutput(
+    val id: MomentId, val sourceStart: Double, val duration: Double, val project: String,
+    val published: String = "",
+)
+
 internal data class AutoClipState(
     val source: AutoClipSource? = null,
     val running: Boolean = false,
@@ -116,6 +121,7 @@ internal data class AutoClipState(
     val speechModel: String = "",
     val language: String = "auto",
     val resumeToken: String = "",
+    val outputs: List<MomentOutput> = emptyList(),
 ) {
     fun added(moment: MomentCandidate, existing: Set<String>) = receipts[moment.id]?.let { it in existing } == true
 }
@@ -146,6 +152,12 @@ internal class AutoClipReviewStore(private val file: File) {
         put("lines", state.lines.size)
         state.lines.forEachIndexed { i, line ->
             put("line.$i.start", line.start); put("line.$i.end", line.end); put("line.$i.text", line.text)
+            put("line.$i.words", line.words.size)
+            line.words.forEachIndexed { j, word ->
+                val key = "line.$i.word.$j"
+                put("$key.start", word.start); put("$key.end", word.end)
+                put("$key.text", word.text); put("$key.keyword", word.keyword)
+            }
         }
         put("candidates", state.candidates.size)
         state.candidates.forEachIndexed { i, m ->
@@ -159,6 +171,12 @@ internal class AutoClipReviewStore(private val file: File) {
         put("receipts", state.receipts.size)
         state.receipts.entries.forEachIndexed { i, (key, clip) ->
             id("receipt.$i", key); put("receipt.$i.clip", clip)
+        }
+        put("outputs", state.outputs.size)
+        state.outputs.forEachIndexed { i, output ->
+            val key = "output.$i"
+            id(key, output.id); put("$key.source", output.sourceStart); put("$key.duration", output.duration)
+            put("$key.project", output.project); put("$key.published", output.published)
         }
         put("pending", state.pending.size)
         state.pending.forEachIndexed { i, m ->
@@ -189,7 +207,13 @@ internal class AutoClipReviewStore(private val file: File) {
         val target = d("target").also { require(it in 10.0..90.0) }
         val limit = n("limit", 6).also { require(it >= 1) }
         val lines = List(n("lines", 100_000)) { i ->
-            SpeechLine(d("line.$i.start"), d("line.$i.end"), s("line.$i.text")).also {
+            val words = List(p.getProperty("line.$i.words", "0").toInt().also { require(it in 0..10000) }) { j ->
+                val key = "line.$i.word.$j"
+                TimedSpeechWord(d("$key.start"), d("$key.end"), s("$key.text"), p.getProperty("$key.keyword", "false").toBoolean()).also {
+                    require(it.start >= 0 && it.end >= it.start && it.end <= source.length + 0.001)
+                }
+            }
+            SpeechLine(d("line.$i.start"), d("line.$i.end"), s("line.$i.text"), words).also {
                 require(it.start >= 0 && it.end >= it.start && it.end <= source.length + 0.001)
             }
         }
@@ -213,12 +237,18 @@ internal class AutoClipReviewStore(private val file: File) {
             PlannedMoment(id("pending.$i"), d("pending.$i.source"), d("pending.$i.duration"), d("pending.$i.timeline"))
         }
         require(pending.all { it.id in candidates.map { c -> c.id } })
+        val outputs = List(p.getProperty("outputs", "0").toInt().also { require(it in 0..10000) }) { i ->
+            val key = "output.$i"
+            MomentOutput(id(key), d("$key.source"), d("$key.duration"), s("$key.project"), s("$key.published")).also {
+                require(it.duration > 0 && it.sourceStart >= source.offset && it.sourceStart + it.duration <= source.offset + source.length + 0.001)
+            }
+        }
         return AutoClipState(source = source, lines = lines, candidates = candidates, trims = trims,
             receipts = receipts, pending = pending, target = target, limit = limit,
             transcriptProvider = p.getProperty("transcriptProvider", "Local speech"),
             momentProvider = p.getProperty("momentProvider", "Local"),
             speechModel = p.getProperty("speechModel", ""), language = p.getProperty("language", "auto"),
-            resumeToken = p.getProperty("resumeToken", "").takeIf { it.matches(Regex("[A-Za-z0-9-]{0,80}")) } ?: "")
+            resumeToken = p.getProperty("resumeToken", "").takeIf { it.matches(Regex("[A-Za-z0-9-]{0,80}")) } ?: "", outputs = outputs)
     }
 
     companion object { private const val MAX_BYTES = 32L * 1024 * 1024 }

@@ -39,8 +39,12 @@ fun main() {
         check(store.load() == AutoClipState())
         store.save(state.copy(running = true, stage = "Adding moments", error = "transient"))
         check(store.load() == state) // no ghost in-progress job after restart
-        store.save(state.copy(pending = emptyList(), trims = emptyMap()))
-        check(store.load() == state.copy(pending = emptyList(), trims = emptyMap()))
+        val enhanced = state.copy(pending = emptyList(), trims = emptyMap(),
+            lines = listOf(SpeechLine(0.0, 2.0, "two words", listOf(
+                TimedSpeechWord(0.0, 0.9, "two"), TimedSpeechWord(1.0, 2.0, "words", true)))),
+            outputs = listOf(MomentOutput(first.id, 8.0, 12.0, "/separate/project", "content://media/item")))
+        store.save(enhanced)
+        check(store.load() == enhanced)
         check(dir.listFiles()!!.map { it.name } == listOf("review.properties"))
         file.writeText("version=999")
         check(runCatching { store.load() }.isFailure)

@@ -27,5 +27,14 @@ fun main() {
     )
     val surrounding = findMoments(withPointSegment, 30.0, 30.0, 1).single()
     check(surrounding.start == 0.0 && surrounding.end == 30.0 && "Why?" in surrounding.text)
-    println("Moment finder: 11 checks passed")
+    val timed = SpeechLine(1.0, 6.0, "one two three", listOf(
+        TimedSpeechWord(1.0, 2.0, "one"), TimedSpeechWord(2.5, 3.0, "two", true),
+        TimedSpeechWord(4.0, 6.0, "three")))
+    val trimmed = captionWindow(listOf(timed), 2.0, 3.0).single()
+    check(trimmed.text == "two" && trimmed.start == 0.5 && trimmed.end == 1.0)
+    check(trimmed.words.single().keyword)
+    check(captionWindow(listOf(SpeechLine(0.0, 2.0, "partial")), 1.0, 2.0).isEmpty())
+    check(captionWindow(listOf(SpeechLine(2.0, 3.0, "whole")), 1.0, 3.0).single() == SpeechLine(1.0, 2.0, "whole"))
+    check(captionWindow(listOf(SpeechLine(2.0, 2.0, "point")), 1.0, 3.0).isEmpty())
+    println("Moment finder and caption window: 16 checks passed")
 }

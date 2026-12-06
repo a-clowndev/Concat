@@ -109,7 +109,7 @@ import kotlinx.coroutines.delay
 private enum class Menu { Root, Audio, Text }
 
 /** A tool's options, open above the toolbar. */
-private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, Stickers, Cover, Fancam, AutoClip }
+private enum class Panel { Speed, Volume, Opacity, Fade, Crop, Mask, Animation, TextNew, TextEdit, Effects, Filters, Transitions, Aspect, Background, Captions, Speech, Voiceover, Stickers, Cover, Fancam, AutoClip, LinkImport }
 
 /** The panels that belong to the selected clip, closed when it is let go. */
 private val CLIP_PANELS = setOf(Panel.Speed, Panel.Volume, Panel.Opacity, Panel.Fade, Panel.Crop, Panel.Mask, Panel.Animation, Panel.TextEdit, Panel.Effects, Panel.Filters, Panel.Fancam)
@@ -125,7 +125,7 @@ private class Tool(val icon: ImageVector, val label: String, val enabled: Boolea
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: String? = null) {
+fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: String? = null, incomingLink: String? = null, onLinkConsumed: () -> Unit = {}) {
     val application = LocalContext.current.applicationContext as Application
     val model: EditorViewModel = viewModel(
         key = "$path#$session",
@@ -153,6 +153,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
         factory = viewModelFactory { initializer { CatalogueViewModel(application) } },
     )
     val ui by model.ui.collectAsStateWithLifecycle()
+    val autoClipState by autoClip.state.collectAsStateWithLifecycle()
     val haptics = LocalHapticFeedback.current
     var menu by remember { mutableStateOf(Menu.Root) }
     var panel by remember {
@@ -160,9 +161,19 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
             when (startTool) {
                 "captions" -> Panel.Captions
                 "speech" -> Panel.Speech
+                "url" -> Panel.LinkImport
+                "autoclip" -> Panel.AutoClip
                 else -> null
             },
         )
+    }
+    var linkSeed by remember { mutableStateOf("") }
+    LaunchedEffect(incomingLink) {
+        if (incomingLink != null) {
+            linkSeed = incomingLink
+            panel = Panel.LinkImport
+            onLinkConsumed()
+        }
     }
     var shownPanel by remember { mutableStateOf(panel) }
     if (panel != null) shownPanel = panel
@@ -187,7 +198,12 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
         onDispose { lifecycle.removeObserver(observer) }
     }
     fun autoClipApplying() = autoClip.state.value.let {
-        it.running && it.stage in setOf("Adding moments", "Recovering last append")
+        it.running && it.stage in setOf("Adding moments", "Adding captions", "Recovering last append")
+    }
+    fun closeEditor() {
+        val analysis = autoClip.state.value
+        if (analysis.running && analysis.stage != "Loading review") panel = Panel.AutoClip
+        else model.close(onClosed)
     }
     BackHandler {
         when {
@@ -197,7 +213,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
             panel != null -> panel = null
             ui.selected != null -> model.select(null)
             menu != Menu.Root -> menu = Menu.Root
-            else -> model.close(onClosed)
+            else -> closeEditor()
         }
     }
 
@@ -225,17 +241,31 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     // Opened for captions on a project with nothing in it to caption (the
     // home's Auto captions): the video is asked for first, then the
     // captions open on it. Cancelling the pick still opens the captions.
-    var askedForVideo by remember { mutableStateOf(startTool != "captions") }
+    val videoTool = startTool in setOf("captions", "autoclip", "fancam")
+    var askedForVideo by remember { mutableStateOf(!videoTool) }
+    var awaitingFancam by remember { mutableStateOf(startTool == "fancam") }
     val pickForCaptions = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) model.import(listOf(uri), audio = false)
-        panel = Panel.Captions
+        panel = when (startTool) {
+            "autoclip" -> Panel.AutoClip
+            "fancam" -> null
+            else -> Panel.Captions
+        }
+        if (uri == null) awaitingFancam = false
     }
     LaunchedEffect(view != null) {
         if (askedForVideo || view == null) return@LaunchedEffect
         askedForVideo = true
-        if (view.clips.none { it.kind.hasSound }) {
+        if (view.clips.none { if (startTool == "captions") it.kind.hasSound else it.kind == ClipKind.Video }) {
             panel = null
             pickForCaptions.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+        }
+    }
+    LaunchedEffect(view, awaitingFancam) {
+        if (awaitingFancam) view?.clips?.firstOrNull { it.kind == ClipKind.Video }?.let {
+            model.select(it.id)
+            panel = Panel.Fancam
+            awaitingFancam = false
         }
     }
     val coverImage = remember(ui.cover) { ui.cover?.asImageBitmap() }
@@ -256,8 +286,8 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
             TopBar(
                 name = view?.name ?: "",
                 resolution = view?.let { resolutionLabel(it) } ?: "",
-                canExport = view != null && view.clips.isNotEmpty(),
-                onClose = { if (!autoClipApplying()) model.close(onClosed) },
+                canExport = view != null && view.clips.isNotEmpty() && !autoClipState.running && !ui.busy,
+                onClose = { if (!autoClipApplying()) closeEditor() },
                 onRename = { renaming = true },
                 onExport = { exporting = true },
             )
@@ -401,6 +431,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 )
                                 Panel.Stickers -> StickersPanel(ui.stickers, { card -> model.addSticker(card, stickerName(application, card)) }, close)
                                 Panel.Captions -> CaptionsSheet(captions, model, preferClip = selected?.id, onDismiss = close)
+                                Panel.LinkImport -> LinkImportPanel(model, linkSeed, close)
                                 Panel.AutoClip -> AutoClipAddon(autoClip, model, selected?.id, close)
                                 Panel.Fancam -> if (view != null && selected != null) androidx.compose.runtime.key(selected.id) {
                                     FancamAddon(model, view, selected, ui.position, close)
@@ -659,6 +690,7 @@ private fun toolsFor(selected: Clip?, menu: Menu, mainTrackId: String?, panel: P
                 },
                 Tool(ConcatIcons.Import, stringResource(R.string.common_media), onClick = a.addMedia),
                 Tool(ConcatIcons.Sparkle, "Auto Clip", active = panel == Panel.AutoClip, onClick = open(Panel.AutoClip)),
+                Tool(ConcatIcons.Link, "Import link", active = panel == Panel.LinkImport, onClick = open(Panel.LinkImport)),
             )
             Menu.Audio -> listOf(
                 Tool(ConcatIcons.ChevronLeft, "") { a.setMenu(Menu.Root) },
