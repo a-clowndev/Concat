@@ -24,6 +24,26 @@ fun main() {
         check(splitSnapshots.first().config.render.podcast == splitConfig.render.podcast)
         check(splitSnapshots.last().config.render.podcast == otherCamera.render.podcast)
         check(runCatching { snapshotClipJobs(listOf(a.input), config.copy(render = config.render.copy(podcast = PodcastSplit())), emptyMap()) }.isFailure)
+        // Native editor jobs are independent review IDs and persist the exact selected
+        // source window (not merely the first video in the project).
+        val snapshot = AutoClipSource("timeline", "chosen-second-clip", "media", "track", 7.25, 42.5, "media/video.mp4", 100.0)
+        val editorJob = projectClipJob("/projects/existing", "Existing video", snapshot, "/projects/existing/media/video.mp4",
+            config.copy(automatic = false))
+        val editorQ = ClipJobQueue(dir.resolve("editor-queue.properties"))
+        editorQ.add(listOf(editorJob))
+        check(editorQ.claim()?.sourceSnapshot == snapshot)
+        val restartedEditorQ = ClipJobQueue(dir.resolve("editor-queue.properties"))
+        val pausedEditorJob = requireNotNull(restartedEditorQ.get(editorJob.id))
+        check(pausedEditorJob.status == ClipJobStatus.PAUSED && pausedEditorJob.reviewId == editorJob.reviewId)
+        check(pausedEditorJob.sourceSnapshot == snapshot && pausedEditorJob.localFile == editorJob.localFile)
+        val seeded = seedProjectReview(pausedEditorJob)
+        check(seeded.source == snapshot && seeded.analysisId == editorJob.reviewId && seeded.automatic == null)
+        check(seeded.language == config.language && seeded.target == config.target && seeded.jobOptions == editorJob.config.render)
+        val secondAnalysis = projectClipJob(editorJob.project, "Another", snapshot, editorJob.localFile, config)
+        check(secondAnalysis.reviewId != editorJob.reviewId && seedProjectReview(secondAnalysis).automatic != null)
+        check(runCatching { restartedEditorQ.update(editorJob.id) { it.copy(reviewId = secondAnalysis.reviewId) } }.isFailure)
+        restartedEditorQ.requeue(editorJob.id)
+        check(restartedEditorQ.claim()?.reviewId == editorJob.reviewId)
         q.add(listOf(a, b))
         check(q.jobs.value == listOf(a,b))
         q.move(b.id, -1)
@@ -32,9 +52,13 @@ fun main() {
         q.progress(b.id, "Transcribing", 0.5f)
         check(q.get(b.id)?.progress == 0.5f)
         q.update(b.id) { it.copy(project = "/projects/b", localFile = "/media/b.mp4") }
+        val pinned = java.util.UUID.randomUUID().toString()
+        q.pinReview(b.id, pinned)
+        check(runCatching { q.pinReview(b.id, java.util.UUID.randomUUID().toString()) }.isFailure)
         val recovered = ClipJobQueue(file)
         check(recovered.get(b.id)?.status == ClipJobStatus.PAUSED)
         check(recovered.get(b.id)?.project == "/projects/b")
+        check(recovered.get(b.id)?.reviewId == pinned)
         check(recovered.get(b.id)?.config == config)
         recovered.requeue(b.id)
         check(recovered.claim()?.id == b.id)
@@ -121,6 +145,6 @@ fun main() {
         check(recommendedClipModel(4_000_000_000, false) == "base-q5_1")
         check(recommendedClipModel(2_000_000_000, false) == "tiny-q5_1")
         check(recommendedClipModel(8_000_000_000, true) == "tiny-q5_1")
-        println("AI Clip queue: 44 checks passed (ordering, STOPPING, exclusive claim, restart, plan revision, checkpoint reuse, source window, RAM model)")
+        println("AI Clip queue: base checks plus editor job snapshot, pinned review and restart passed (ordering, STOPPING, exclusive claim, plan revision, checkpoint reuse, source window, RAM model)")
     } finally { dir.deleteRecursively() }
 }

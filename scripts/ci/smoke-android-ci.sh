@@ -24,6 +24,7 @@ require_marker() {
 }
 if [[ $api == 35 ]]; then
     require_marker "smoke: real multilingual Whisper model download, Indonesian ASR, ranking and queue export passed"
+    require_marker "smoke: editor background queue preserves selected source and concurrent native project edits"
     require_marker "smoke: Android H264/AAC split-track mux and sample preservation passed"
 fi
 require_marker "smoke: persistent queue MP4 publication and revision-aware re-export passed"

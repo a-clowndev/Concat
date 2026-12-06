@@ -60,12 +60,11 @@ internal fun planMomentAppend(
 ): List<PlannedMoment> {
     require(timelineEnd.isFinite() && timelineEnd >= 0 && fps.isFinite() && fps > 0)
     require(chosen.map { it.id }.distinct().size == chosen.size)
-    val ordered = chosen.sortedBy { it.start }
-    val ranges = momentSourceRanges(source.offset, source.length, source.total, fps,
-        ordered.map { it.withTrim(trims[it.id], source.length) })
+    val ordered = chosen.map { it to it.withTrim(trims[it.id], source.length) }.sortedBy { it.second.start }
+    val ranges = momentSourceRanges(source.offset, source.length, source.total, fps, ordered.map { it.second })
     var at = ceil(timelineEnd * fps - 1e-7) / fps
     return ordered.zip(ranges).map { (moment, range) ->
-        PlannedMoment(moment.id, range.first, range.second, at).also { at += range.second }
+        PlannedMoment(moment.first.id, range.first, range.second, at).also { at += range.second }
     }
 }
 
@@ -338,7 +337,20 @@ internal class AutoClipReviewStore(
         val source = state.source
         if (anchorProject != null) {
             // Archive the previous legacy review before replacing the project pointer.
-            val previous = if (file.isFile) load() else AutoClipState()
+            val previous = if (file.isFile) try {
+                load()
+            } catch (e: IllegalArgumentException) {
+                // Invalid data (including a broken analysis pointer) must not
+                // permanently block a new analysis. Preserve the unreadable
+                // pointer and leave the referenced analysis untouched.
+                val backup = File(file.parentFile, file.name + ".unreadable-" + UUID.randomUUID())
+                val temp = File.createTempFile("unreadable-", ".tmp", file.parentFile)
+                try {
+                    file.inputStream().use { input -> FileOutputStream(temp).use { out -> input.copyTo(out); out.fd.sync() } }
+                    Files.move(temp.toPath(), backup.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                } finally { temp.delete() }
+                AutoClipState()
+            } else AutoClipState()
             if (previous.source != null && previous.analysisId.isNotBlank()) {
                 val archive = analysisStore(previous.analysisId)
                 if (!archive.file.isFile) archive.save(previous)

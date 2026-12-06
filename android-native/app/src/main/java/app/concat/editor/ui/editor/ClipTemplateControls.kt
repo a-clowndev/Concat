@@ -9,6 +9,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import app.concat.editor.concat
+import app.concat.editor.media.sourceVideoFormat
+import java.io.File
 import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.theme.ConcatType
 import org.json.JSONArray
@@ -92,17 +95,34 @@ internal fun BackgroundAndAudioOptions(options: BatchOptions, enabled: Boolean, 
     Slider(options.sourceVolume.toFloat(), { change(options.copy(sourceVolume = it.toInt())) }, valueRange = 0f..100f, enabled = enabled)
 }
 
+/** The same source/output frame grid used by separateOutputs, not the preview timeline FPS. */
+@Composable
+internal fun rememberOutputFps(file: File?, requested: Int): Double? {
+    val api = LocalContext.current.applicationContext.concat.api
+    if (requested > 0) return requested.toDouble()
+    val rate by key(file) { produceState<Double?>(null, file) {
+        value = if (file?.isFile == true) {
+            runCatching {
+                val format = sourceVideoFormat(api.request(JSONObject().put("method", "media.probe")
+                    .put("path", file.absolutePath)) as JSONObject)
+                format.rateNum.toDouble() / format.rateDen
+            }.getOrNull()
+        } else null
+    } }
+    return rate
+}
+
 @Composable
 internal fun QuickMomentDialog(moment: MomentCandidate, initial: BatchOptions, source: String?, offset: Double,
-    initialEditChoice: String, trim: MomentTrim?, onClose: () -> Unit,
+    initialEditChoice: String, trim: MomentTrim?, analysisSource: AutoClipSource?, fps: Double?, onClose: () -> Unit,
     onSave: (BatchOptions, Boolean, String) -> Unit, onReset: () -> Unit) {
     var value by remember(moment.id) { mutableStateOf(initial) }
     var tab by remember { mutableStateOf(if (initial.nativeTemplate != null) "caption" else "hook") }
     var showPreview by remember { mutableStateOf(false) }
     var all by remember { mutableStateOf(false) }
-    val allowed = editorialChoices(moment, trim, initial.nativeTemplate != null)
+    val allowed = editorialChoices(moment, trim, initial.nativeTemplate != null, analysisSource, fps)
     val choices = listOf("none" to "Original", "cut" to "Cut middle", "hook" to "Move hook first").filter { it.first in allowed }
-    var editChoice by remember { mutableStateOf(initialEditChoice.takeIf { old -> choices.any { it.first == old } } ?: "none") }
+    var editChoice by remember(moment.id, allowed) { mutableStateOf(initialEditChoice.takeIf { old -> choices.any { it.first == old } } ?: "none") }
     AlertDialog(onDismissRequest = onClose, title = { Text("Quick Edit · ${moment.title.take(35).ifBlank { "Moment" }}") },
         text = { Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text("Score ${moment.score} · ${"%.1f".format(moment.end - moment.start)}s", style = ConcatType.label)

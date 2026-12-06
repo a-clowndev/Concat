@@ -25,6 +25,7 @@ mkdir -p "$2"
     [[ ${DROP_P4:-0} == 1 ]] || echo "smoke: native multi-slot layout, exact source bindings, two-camera split and reopen passed"
     if [[ ${6:-} == --speech ]]; then
         echo "smoke: real multilingual Whisper model download, Indonesian ASR, ranking and queue export passed"
+        [[ ${DROP_BACKGROUND:-0} == 1 ]] || echo "smoke: editor background queue preserves selected source and concurrent native project edits"
         [[ ${DROP_MUX:-0} == 1 ]] || echo "smoke: Android H264/AAC split-track mux and sample preservation passed"
     fi
 } > "$2/logcat.txt"
@@ -49,6 +50,9 @@ for marker in DROP_P0 DROP_P2 DROP_P3 DROP_P4; do
 done
 if DROP_PREVIEW=1 bash smoke-android-ci.sh 30 fake.apk; then
     echo "missing preview marker was accepted" >&2; exit 1
+fi
+if DROP_BACKGROUND=1 bash smoke-android-ci.sh 35 fake.apk; then
+    echo "missing editor background marker was accepted" >&2; exit 1
 fi
 if DROP_MUX=1 bash smoke-android-ci.sh 35 fake.apk; then
     echo "missing mux marker was accepted" >&2; exit 1

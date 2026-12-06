@@ -160,7 +160,11 @@ class MainActivity : ComponentActivity() {
                         tool = null
                         if (reviewProject != null) reviewSession += 1
                     }, startTool = tool, incomingLink = incomingLink,
-                        onLinkConsumed = { incomingLink = null })
+                        onLinkConsumed = { incomingLink = null }, onQueued = { id ->
+                            reviewProject = null; reviewId = null
+                            settings = false; queue = true; incomingJob = id
+                            incomingQueue = false; incomingDetail = false
+                        })
                     if (incomingDetail && incomingJob != null) AiClipJobNotificationDialog(
                         requireNotNull(incomingJob), onQueueAfterClose = { incomingDetail = false },
                         onDismiss = { incomingDetail = false; incomingQueue = false; incomingJob = null })

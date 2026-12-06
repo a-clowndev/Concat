@@ -10,7 +10,7 @@ internal fun momentSourceRanges(offset: Double, duration: Double, total: Double,
     require(offset >= 0 && duration > 0 && fps > 0 && offset + duration <= total + 0.001)
     require(moments.size in 1..6)
     val ordered = moments.sortedBy { it.start }
-    require(ordered.zipWithNext().all { (a,b) -> a.end <= b.start })
+    require(ordered.zipWithNext().all { (a,b) -> a.end <= b.start }) { "Selected moment ranges overlap. Adjust trim or create each clip separately." }
     return ordered.map { m ->
         require(m.start.isFinite() && m.end.isFinite() && m.start >= 0 && m.end > m.start && m.end <= duration + 0.001)
         val from = ceil((offset + m.start) * fps - 1e-7) / fps

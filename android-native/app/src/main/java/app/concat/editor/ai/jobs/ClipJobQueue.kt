@@ -4,6 +4,7 @@ package app.concat.editor.ai.jobs
 import app.concat.editor.ui.editor.BatchOptions
 import app.concat.editor.ui.editor.applyTemplate
 import app.concat.editor.ui.editor.AutoClipState
+import app.concat.editor.ui.editor.AutoClipSource
 import app.concat.editor.ui.editor.AutomaticPipeline
 import app.concat.editor.ui.editor.readBatchOptions
 import app.concat.editor.ui.editor.write
@@ -20,7 +21,7 @@ internal enum class ClipJobStatus { WAITING, RUNNING, STOPPING, PAUSED, CANCELLE
 internal enum class ClipJobPhase { ANALYSIS, RENDER }
 internal enum class ClipJobStep { SOURCE, MODEL, TRANSCRIPT, MOMENTS, EXPORT }
 internal val activeClipStatuses = setOf(ClipJobStatus.RUNNING, ClipJobStatus.STOPPING)
-internal enum class ClipInputKind { GALLERY, LINK }
+internal enum class ClipInputKind { GALLERY, LINK, PROJECT }
 
 internal data class ClipJobInput(val kind: ClipInputKind, val value: String, val name: String,
     val authorizedYoutube: Boolean = false) {
@@ -72,11 +73,33 @@ internal data class ClipQueueJob(
     val step: ClipJobStep = ClipJobStep.SOURCE,
     val refreshPlans: Boolean = false,
     val notice: String = "",
+    val sourceSnapshot: AutoClipSource? = null,
+    val reviewId: String = "",
 ) {
     init {
         require(id.matches(Regex("[a-f0-9-]{36}")) && progress.isFinite() && progress in 0f..1f)
+        require(reviewId.isBlank() || runCatching { UUID.fromString(reviewId).toString() == reviewId }.getOrDefault(false))
+        require(if (input.kind == ClipInputKind.PROJECT) sourceSnapshot != null && project.isNotBlank() &&
+            localFile.isNotBlank() && reviewId.isNotBlank() else sourceSnapshot == null)
         require(project.length <= 4096 && localFile.length <= 4096 && error.length <= 2000 && stage.length <= 240 && notice.length <= 400)
     }
+}
+
+/** A native editor job keeps the exact selected clip/window and its own review identity.
+ * The project is not duplicated and its timeline is never modified by analysis. */
+internal fun projectClipJob(project: String, name: String, source: AutoClipSource, file: String,
+    config: ClipJobConfig, reviewId: String = UUID.randomUUID().toString()): ClipQueueJob =
+    ClipQueueJob(ClipJobInput(ClipInputKind.PROJECT, project, name.take(160).ifBlank { "Project video" }),
+        config, project = project, localFile = file, sourceSnapshot = source, reviewId = reviewId)
+
+internal fun seedProjectReview(job: ClipQueueJob): AutoClipState {
+    val source = requireNotNull(job.sourceSnapshot)
+    val cfg = job.config
+    return AutoClipState(source = source, target = cfg.target, limit = cfg.count,
+        speechModel = cfg.localModel, language = cfg.language, resumeToken = job.reviewId,
+        automatic = if (cfg.automatic) AutomaticPipeline(cfg.target, cfg.count, cfg.render.copy(export = true)) else null,
+        transcriptPlanJson = cfg.transcriptPlan, momentPlanJson = cfg.momentPlan, jobOptions = cfg.render,
+        analysisId = job.reviewId, originProject = job.project, sourceAssetPath = job.localFile)
 }
 
 /** Durable ordered records, single active claim, and explicit recovery after process death. */
@@ -108,7 +131,21 @@ internal class ClipJobQueue(private val file: File) {
     @Synchronized fun update(id: String, change: (ClipQueueJob) -> ClipQueueJob): ClipQueueJob {
         val before = get(id) ?: error("Job does not exist.")
         val after = change(before)
-        require(after.id == before.id && after.input == before.input && after.config == before.config)
+        require(after.id == before.id && after.input == before.input && after.config == before.config &&
+            after.sourceSnapshot == before.sourceSnapshot && after.reviewId == before.reviewId &&
+            (before.sourceSnapshot == null || (after.project == before.project && after.localFile == before.localFile)))
+        set(mutable.value.map { if (it.id == id) after else it })
+        return after
+    }
+
+    /** Associate older/gallery jobs with their durable review after its first save.
+     * Once pinned, a later analysis of the same project cannot replace the job's review. */
+    @Synchronized fun pinReview(id: String, reviewId: String): ClipQueueJob {
+        val before = requireNotNull(get(id))
+        require(before.project.isNotBlank() && reviewId.isNotBlank())
+        require(before.reviewId.isBlank() || before.reviewId == reviewId)
+        if (before.reviewId == reviewId) return before
+        val after = before.copy(reviewId = reviewId)
         set(mutable.value.map { if (it.id == id) after else it })
         return after
     }
@@ -206,6 +243,13 @@ internal class ClipJobQueue(private val file: File) {
             j.config.render.write(p, "$key.render")
             put("project", j.project); put("localFile", j.localFile); put("stage", j.stage); put("progress", j.progress); put("error", j.error)
             put("step", j.step.name); put("refreshPlans", j.refreshPlans); put("notice", j.notice)
+            if (j.reviewId.isNotBlank()) put("reviewId", j.reviewId)
+            j.sourceSnapshot?.let { source ->
+                put("snapshot.timeline", source.timeline); put("snapshot.clip", source.clip)
+                put("snapshot.media", source.media); put("snapshot.track", source.track)
+                put("snapshot.offset", source.offset); put("snapshot.length", source.length)
+                put("snapshot.path", source.path); put("snapshot.total", source.total)
+            }
         }
         val parent = requireNotNull(file.parentFile)
         check(parent.isDirectory || parent.mkdirs())
@@ -239,7 +283,11 @@ internal class ClipJobQueue(private val file: File) {
             ClipQueueJob(input, config, v("id"), v("created").toLong(), ClipJobStatus.valueOf(v("status")),
                 ClipJobPhase.valueOf(v("phase")), v("project"), v("localFile"), v("stage"), v("progress").toFloat(), v("error"),
                 p.getProperty("$key.step")?.let(ClipJobStep::valueOf) ?: ClipJobStep.SOURCE,
-                p.getProperty("$key.refreshPlans", "false").toBooleanStrict(), p.getProperty("$key.notice", ""))
+                p.getProperty("$key.refreshPlans", "false").toBooleanStrict(), p.getProperty("$key.notice", ""),
+                if (input.kind == ClipInputKind.PROJECT) AutoClipSource(v("snapshot.timeline"), v("snapshot.clip"),
+                    v("snapshot.media"), v("snapshot.track"), v("snapshot.offset").toDouble(), v("snapshot.length").toDouble(),
+                    v("snapshot.path"), v("snapshot.total").toDouble()) else null,
+                p.getProperty("$key.reviewId", ""))
         }.also { require(it.map { job -> job.id }.distinct().size == it.size && it.count { job -> job.status in activeClipStatuses } <= 1) }
     }
 

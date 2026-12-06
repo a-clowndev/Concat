@@ -6,6 +6,8 @@ package app.concat.editor
 import android.util.Log
 import app.concat.editor.api.Commands
 import app.concat.editor.ai.jobs.ClipJobStatus
+import app.concat.editor.ai.jobs.ClipJobStep
+import app.concat.editor.ai.jobs.projectClipJob
 import app.concat.editor.media.ProjectArchive
 import app.concat.editor.media.sourceVideoFormat
 import app.concat.editor.media.smokeMuxDownloadedTracks
@@ -367,6 +369,60 @@ object Smoke {
                                 ?.use { it.statSize > 0 } == true
                         })
                         Log.i(TAG, "smoke: real multilingual Whisper model download, Indonesian ASR, ranking and queue export passed")
+                        // Submit a real native-editor source, not a gallery/link
+                        // import. Select the SECOND clip with a nonzero source
+                        // offset and edit a different native project while
+                        // the process-owned analysis is running.
+                        val sourceView = app.api.open(result.project)
+                        val original = requireNotNull(review.source)
+                        val frame = 1.0 / sourceView.fps
+                        val beforeIds = sourceView.clips.map { it.id }.toSet()
+                        val changed = app.api.apply(result.project, JSONObject().put("op", "addMomentRanges")
+                            .put("mediaId", original.media).put("trackId", original.track).put("start", sourceView.duration)
+                            .put("ranges", JSONArray().put(JSONArray().put(original.offset + frame).put(original.length - 2 * frame))))
+                        val selectedClip = changed.clips.single { it.id !in beforeIds }
+                        val exact = requireNotNull(AutoClipSource.capture(changed, selectedClip.id))
+                        check(exact.offset > original.offset && exact.clip != original.clip)
+                        app.api.save(result.project)
+                        app.api.close(result.project, save = false)
+                        val editorJob = projectClipJob(result.project, "Editor background source", exact,
+                            requireNotNull(review.assetFile()).absolutePath,
+                            result.config.copy(automatic = false, render = defaultClipOptions()))
+                        val backgroundId = requireNotNull(queue.submitProject(editorJob))
+                        val transcribing = withTimeout(90_000) {
+                            queue.jobs.first { records -> records.any { it.id == backgroundId &&
+                                (it.step.ordinal >= ClipJobStep.TRANSCRIPT.ordinal || it.status in
+                                    setOf(ClipJobStatus.FAILED, ClipJobStatus.PAUSED, ClipJobStatus.REVIEW)) } }
+                                .first { it.id == backgroundId }
+                        }
+                        check(transcribing.status == ClipJobStatus.RUNNING && transcribing.step == ClipJobStep.TRANSCRIPT) {
+                            "Background job did not enter transcription: ${transcribing.status} / ${transcribing.stage}"
+                        }
+                        check(queue.running.value && queue.isLocked(result.project))
+                        check(!queue.isLocked(first.project))
+                        val other = app.api.open(first.project)
+                        try {
+                            val otherEdit = app.api.apply(first.project, Commands.addTextClip(0.0,
+                                Commands.textStyle("Edited during background analysis", 0.05, "#FFFFFF"), duration = .5))
+                            check(otherEdit.clips.size == other.clips.size + 1)
+                            app.api.save(first.project)
+                        } finally { app.api.close(first.project, save = false) }
+                        val backgroundResult = withTimeout(420_000) {
+                            queue.jobs.first { records -> records.any { it.id == backgroundId &&
+                                it.status in setOf(ClipJobStatus.REVIEW, ClipJobStatus.FAILED, ClipJobStatus.PAUSED) } }
+                                .first { it.id == backgroundId }
+                        }
+                        check(backgroundResult.status == ClipJobStatus.REVIEW) { "Background editor queue: ${backgroundResult.status}: ${backgroundResult.error}" }
+                        withTimeout(10_000) { queue.running.first { !it } }
+                        val backgroundReview = requireNotNull(queue.review(backgroundResult))
+                        check(backgroundReview.source == exact && backgroundReview.analysisId == editorJob.reviewId)
+                        check(backgroundReview.lines.isNotEmpty() && backgroundReview.candidates.isNotEmpty() && backgroundReview.outputs.isEmpty())
+                        check(queue.review(result)?.source == original)
+                        val unchanged = app.api.open(result.project)
+                        try { check(exact.matches(unchanged) && unchanged.clip(original.clip) == changed.clip(original.clip)) }
+                        finally { app.api.close(result.project, save = false) }
+                        Log.i(TAG, "smoke: editor background queue preserves selected source and concurrent native project edits")
+
                     }
                 }
                 app.exports.dismiss()

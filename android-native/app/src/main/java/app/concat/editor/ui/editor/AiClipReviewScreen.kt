@@ -42,6 +42,8 @@ import app.concat.editor.ai.providers.AiTask
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import app.concat.editor.R
+import app.concat.editor.ai.jobs.ClipJobConfig
+import app.concat.editor.ai.jobs.projectClipJob
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -111,8 +113,9 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
     val selectedIds = state.selected ?: state.candidates.map { it.id }.toSet()
     val selected = state.candidates.filter { it.id in selectedIds }
     val options = state.jobOptions ?: defaultClipOptions()
+    val outputFps = rememberOutputFps(file?.takeIf { readable }, options.fps)
     fun compatible(moment: MomentCandidate) = (state.drafts[moment.id]?.editChoice ?: "none") in
-        editorialChoices(moment, state.trims[moment.id], options.nativeTemplate != null)
+        editorialChoices(moment, state.trims[moment.id], options.nativeTemplate != null, source, outputFps)
     val layoutReady = options.layoutReady && options.managedAssets.all { File(it).isFile }
     val outputReady = editable && selected.isNotEmpty() && readable && layoutReady && selected.all(::compatible)
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
@@ -194,7 +197,7 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
     quickMoment?.let { moment ->
         val draft = state.drafts[moment.id] ?: MomentDraft()
         QuickMomentDialog(moment, options.withQuickStyle(draft.renderOverride), file?.takeIf { readable }?.absolutePath,
-            (source?.offset ?: 0.0) + (state.trims[moment.id]?.start ?: moment.start), draft.editChoice, state.trims[moment.id],
+            (source?.offset ?: 0.0) + (state.trims[moment.id]?.start ?: moment.start), draft.editChoice, state.trims[moment.id], source, outputFps,
             onClose = { quickMoment = null }, onSave = { value, all, choice ->
                 model.setDrafts(quickEditDrafts(state.drafts, selectedIds, moment.id, value, all, choice)); quickMoment = null
             }, onReset = { model.setDraft(moment.id, draft.copy(renderOverride = null, editChoice = "none")); quickMoment = null })
@@ -274,7 +277,25 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
         if (state.pending.isNotEmpty()) Text(stringResource(R.string.phoneAiReview_recoverAppend), color = ConcatColors.warn)
         if (state.batch != null || state.automatic != null) {
             Text(stringResource(R.string.phoneAiReview_resumeBatchNotice), color = ConcatColors.fg)
-            OutlinedButton(onClick = { startWork { if (state.batch != null) model.resumeBatch(null) else model.resumeAutomatic(null) } },
+            OutlinedButton(onClick = { startWork {
+                val automatic = state.automatic
+                if (state.batch != null) model.resumeBatch(null)
+                else if (automatic != null && state.lines.isEmpty() && source != null && file != null) {
+                    val cfg = ClipJobConfig(state.speechModel, state.language, automatic.target, automatic.count,
+                        true, state.transcriptPlanJson.ifBlank { app.aiSettings.plan(AiTask.TRANSCRIPT).json().toString() },
+                        state.momentPlanJson.ifBlank { app.aiSettings.plan(AiTask.MOMENT).json().toString() },
+                        automatic.options ?: options)
+                    val job = projectClipJob(state.originProject.ifBlank { project }, file.name, source, file.absolutePath,
+                        cfg, state.analysisId)
+                    scope.launch {
+                        try {
+                            model.flushReview()
+                            if (app.clipQueue.submitProject(job) != null) onBack()
+                            else error = app.clipQueue.message.value ?: "Could not resume background analysis."
+                        } catch (e: Exception) { error = e.message ?: "Could not save review." }
+                    }
+                } else model.resumeAutomatic(null)
+            } },
                 enabled = !state.running && !queueRunning && !saving, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiReview_resume)) }
             if (state.batch != null) TextButton(onClick = model::clearBatch, enabled = !state.running && !queueRunning) { Text(stringResource(R.string.phoneAiReview_clearBatch)) }
         }

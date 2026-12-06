@@ -6,6 +6,7 @@ package app.concat.editor.ui.editor
 import android.app.Application
 import androidx.compose.ui.res.stringResource
 import app.concat.editor.R
+import app.concat.editor.ai.jobs.ClipQueueJob
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -127,7 +128,7 @@ private class Tool(val icon: ImageVector, val label: String, val enabled: Boolea
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: String? = null, incomingLink: String? = null, onLinkConsumed: () -> Unit = {}) {
+fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: String? = null, incomingLink: String? = null, onLinkConsumed: () -> Unit = {}, onQueued: (String?) -> Unit = {}) {
     val application = LocalContext.current.applicationContext as Application
     val model: EditorViewModel = viewModel(
         key = "$path#$session",
@@ -188,12 +189,13 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
     var inlineEdit by remember { mutableStateOf<String?>(null) }
 
     // Pause when the app is covered; save when it is no longer seen.
+    var queueHandoff by remember { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    DisposableEffect(lifecycle, model) {
+    DisposableEffect(lifecycle, model, queueHandoff) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> model.pause()
-                Lifecycle.Event.ON_STOP -> { model.save(); autoClip.persistReview() }
+                Lifecycle.Event.ON_STOP -> { if (!queueHandoff) { model.save(); autoClip.persistReview() } }
                 else -> Unit
             }
         }
@@ -216,8 +218,31 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
             model.close(onClosed)
         }
     }
+    fun enqueueProject(job: ClipQueueJob) {
+        if (queueHandoff || model.ui.value.busy || autoClip.state.value.running) return
+        queueHandoff = true
+        closeScope.launch {
+            try {
+                // Persist the original native project and any previous review
+                // before the process-owned worker is allowed to open it.
+                model.stopMomentPreview()
+                application.concat.api.save(path)
+                if (autoClip.state.value.source != null) autoClip.flushReview()
+            } catch (e: Exception) {
+                queueHandoff = false
+                autoClip.state.value = autoClip.state.value.copy(error = e.message ?: "Could not save project.")
+                return@launch
+            }
+            model.close {
+                val jobId = application.concat.clipQueue.submitProject(job)
+                onClosed()
+                onQueued(jobId)
+            }
+        }
+    }
     BackHandler {
         when {
+            queueHandoff -> Unit
             autoClipApplying() -> Unit
             inlineEdit != null -> inlineEdit = null
             fullscreen -> fullscreen = false
@@ -228,6 +253,15 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
         }
     }
 
+    if (queueHandoff) {
+        Box(Modifier.fillMaxSize().background(ConcatColors.page), contentAlignment = Alignment.Center) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                androidx.compose.material3.CircularProgressIndicator()
+                Text(stringResource(R.string.phoneAiClip_savingForQueue), color = ConcatColors.fgMuted)
+            }
+        }
+        return
+    }
     val pickVisual = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(50)) { uris ->
         model.import(uris, audio = false)
     }
@@ -445,7 +479,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                                 Panel.Stickers -> StickersPanel(ui.stickers, { card -> model.addSticker(card, stickerName(application, card)) }, close)
                                 Panel.Captions -> CaptionsSheet(captions, model, preferClip = selected?.id, onDismiss = close)
                                 Panel.LinkImport -> LinkImportPanel(model, linkSeed, close)
-                                Panel.AutoClip -> AutoClipAddon(autoClip, model, selected?.id, close)
+                                Panel.AutoClip -> AutoClipAddon(autoClip, model, selected?.id, close, ::enqueueProject)
                                 Panel.Fancam -> if (view != null && selected != null) androidx.compose.runtime.key(selected.id) {
                                     FancamAddon(model, view, selected, ui.position, close)
                                 }

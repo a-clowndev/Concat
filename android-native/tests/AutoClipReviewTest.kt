@@ -50,6 +50,20 @@ fun main() {
     check(state.added(first, setOf("clip0", "clip1")))
     check(!state.added(first, setOf("clip1"))) // native Undo/deletion
     check(state.added(first.copy(score = 60), setOf("clip0"))) // redo/rerank
+    // Moving a trim past another moment must not swap stable source IDs.
+    for (fps in listOf(24.0, 25.0, 30.0, 30000.0 / 1001, 60.0)) {
+        val moved = mapOf(first.id to MomentTrim(70.0, 80.0), second.id to MomentTrim(30.0, 40.0))
+        val reordered = planMomentAppend(source, fps, 0.0, listOf(first, second), moved)
+        for (moment in listOf(first, second)) {
+            val single = planMomentAppend(source, fps, 0.0, listOf(moment), moved).single()
+            val multi = reordered.single { it.id == moment.id }
+            check(multi.sourceStart == single.sourceStart && multi.duration == single.duration)
+        }
+    }
+    val edit = MomentCandidate(10.0, 20.0, "editorial", 99, cutMiddle = 12.0 to 15.0)
+    check("cut" in editorialChoices(edit, MomentTrim(10.0, 20.0), false, source, 30.0))
+    check("cut" !in editorialChoices(edit, MomentTrim(11.99, 20.0), false, source, 30.0))
+    check("cut" !in editorialChoices(edit, null, false, source, null))
     val dir = Files.createTempDirectory("auto-clip-review").toFile()
     try {
         val file = dir.resolve("review.properties")
@@ -194,6 +208,22 @@ fun main() {
         val refreshed = output.copy(published = "content://media/new", publishedRevision = projectRevision(project))
         archived.save(enhanced.copy(outputs = listOf(refreshed)))
         check(ClipOutputHistory(dir.resolve("ai-clip-results")).load().single() == refreshed)
+        // A corrupt independent snapshot must not poison the project pointer.
+        val recoveryProject = dir.resolve("recover-project").absolutePath
+        val recovery = AutoClipReviewStore.forProject(dir, recoveryProject)
+        val badId = java.util.UUID.randomUUID().toString()
+        recovery.save(enhanced.copy(analysisId = badId, originProject = recoveryProject))
+        val bad = dir.resolve("auto-clip-analyses/$badId.properties")
+        bad.writeText("version=999")
+        check(runCatching { recovery.load() }.isFailure)
+        val replacementId = java.util.UUID.randomUUID().toString()
+        recovery.save(enhanced.copy(analysisId = replacementId, originProject = recoveryProject))
+        check(recovery.load().analysisId == replacementId)
+        check(bad.readText() == "version=999")
+        check(dir.resolve("auto-clip-reviews").listFiles().orEmpty().any { ".unreadable-" in it.name })
+        dir.resolve("auto-clip-analyses/$replacementId.properties").writeText("version=999")
+        recovery.save(AutoClipState())
+        check(recovery.load().source == null)
         file.writeText("version=999")
         check(runCatching { store.load() }.isFailure)
         store.save(AutoClipState())

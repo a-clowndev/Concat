@@ -125,14 +125,24 @@ internal fun reviewPlaybackBounds(source: AutoClipSource, moment: MomentCandidat
 }
 
 /** Proposed edits are opt-in, and must remain valid for the current source trim. */
-internal fun editorialChoices(moment: MomentCandidate, trim: MomentTrim?, fixedLayout: Boolean): Set<String> {
+internal fun editorialChoices(moment: MomentCandidate, trim: MomentTrim?, fixedLayout: Boolean,
+    source: AutoClipSource? = null, fps: Double? = null): Set<String> {
     val from = trim?.start ?: moment.start
     val to = trim?.end ?: moment.end
     return buildSet {
         add("none")
         if (!fixedLayout) {
-            if (moment.cutMiddle?.let { it.first > from && it.second < to } == true) add("cut")
-            if (moment.hookReorder?.let { it.first > from && it.second <= to } == true) add("hook")
+            fun frameValid(choice: String): Boolean {
+                if (source == null) return true // Legacy callers without output frame information.
+                if (fps == null) return false // Wait for the actual output frame grid.
+                return runCatching {
+                    val range = planMomentAppend(source, fps, 0.0, listOf(moment),
+                        trim?.let { mapOf(moment.id to it) }.orEmpty()).single()
+                    editorialSlices(range, source.offset, fps, moment, choice)
+                }.isSuccess
+            }
+            if (moment.cutMiddle?.let { it.first > from && it.second < to } == true && frameValid("cut")) add("cut")
+            if (moment.hookReorder?.let { it.first > from && it.second <= to } == true && frameValid("hook")) add("hook")
         }
     }
 }

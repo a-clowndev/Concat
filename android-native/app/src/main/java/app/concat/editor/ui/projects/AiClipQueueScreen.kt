@@ -389,7 +389,7 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
     }) { Text(stringResource(R.string.phoneAiClip_ok)) } }) }
     Column(Modifier.fillMaxSize().background(ConcatColors.page).safeDrawingPadding().padding(horizontal = 16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = { if (setup) confirmDiscard = true else onBack() }) { Text(stringResource(R.string.phoneAiClip_back)) }
+            TextButton(onClick = { if (setup) confirmDiscard = true else onBack() }) { Text(stringResource(if (running && !setup) R.string.phoneAiClip_minimizeQueue else R.string.phoneAiClip_back)) }
             Text(if (setup) stringResource(R.string.phoneAiClip_configureClips) else stringResource(R.string.phoneAiClip_aiClip), style = ConcatType.title, color = ConcatColors.fg)
         }
         if (setup) {
@@ -528,7 +528,11 @@ private fun QueueJobCard(job: ClipQueueJob, queue: AiClipQueueManager, onOpen: (
     LaunchedEffect(job.status, showDetails) {
         if (showDetails && job.status !in activeClipStatuses) review = queue.review(job)
     }
-    val sourceName = if (job.input.kind == ClipInputKind.GALLERY) "Gallery" else "Link"
+    val sourceName = when (job.input.kind) {
+        ClipInputKind.GALLERY -> "Gallery"
+        ClipInputKind.LINK -> "Link"
+        ClipInputKind.PROJECT -> "Project video"
+    }
     Column(Modifier.fillMaxWidth().background(ConcatColors.raised, RoundedCornerShape(12.dp)).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(job.input.name, style = ConcatType.heading, color = ConcatColors.fg)
@@ -570,7 +574,7 @@ private fun QueueJobCard(job: ClipQueueJob, queue: AiClipQueueManager, onOpen: (
             TextButton(onClick = { clipboard.setText(AnnotatedString(job.error)) }) { Text(stringResource(R.string.phoneAiClip_copyError)) }
         }
         if (!readOnly && showReviewActions && job.status in setOf(ClipJobStatus.REVIEW, ClipJobStatus.COMPLETE)) {
-            Button(onClick = { onOpen(job.project, "review") }, modifier = Modifier.fillMaxWidth()) { Text("Review moments") }
+            Button(onClick = { onOpen(job.project, job.reviewId.takeIf { it.isNotBlank() }?.let { "review:$it" } ?: "review") }, modifier = Modifier.fillMaxWidth()) { Text("Review moments") }
         }
         if (!readOnly) FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             when (job.status) {

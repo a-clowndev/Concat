@@ -105,6 +105,44 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
         }
     }
 
+    /** Called only after the originating native editor has saved and closed.
+     * A waiting record is durable before the existing worker can claim it. */
+    fun submitProject(job: ClipQueueJob): String? = try {
+        val repo = requireNotNull(repository) { "The saved queue is unavailable." }
+        require(job.input.kind == ClipInputKind.PROJECT)
+        check(!isLocked(job.project)) { "This project already has active or queued AI work." }
+        check(File(job.localFile).isFile) { "The selected source file is missing." }
+        // Old queue records pointed at the current project alias. Pin any
+        // valid previous review before this new job can replace that alias.
+        val legacy = repo.jobs.value.filter { it.project == job.project && it.reviewId.isBlank() }
+        if (legacy.size == 1) {
+            val store = AutoClipReviewStore.forProject(app.filesDir, job.project)
+            val previous = runCatching { store.load() }.getOrNull()
+            if (previous?.source != null && previous.analysisId.isNotBlank()) {
+                store.save(previous)
+                repo.pinReview(legacy.single().id, previous.analysisId)
+            }
+        }
+        val existing = repo.jobs.value.firstOrNull { it.reviewId == job.reviewId }
+        val id = if (existing != null) {
+            check((existing.sourceSnapshot == null || existing.sourceSnapshot == job.sourceSnapshot) && existing.project == job.project)
+            repo.requeue(existing.id).id
+        } else {
+            repo.add(listOf(job))
+            job.id
+        }
+        describeActive()
+        start()
+        id
+    } catch (e: Exception) {
+        message.value = safeError(e)
+        null
+    }
+
+    private fun reviewStore(job: ClipQueueJob, path: String = job.project): AutoClipReviewStore =
+        if (job.reviewId.isNotBlank()) AutoClipReviewStore.forAnalysis(app.filesDir, job.reviewId)
+        else AutoClipReviewStore.forProject(app.filesDir, path)
+
     suspend fun clearSpeechCache() {
         val lease = "speech-cache-" + UUID.randomUUID()
         check(!running.value && app.exports.state.value !is ExportState.Running && app.analysis.beginPreview(lease) {}) {
@@ -419,6 +457,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
             check(directory.isDirectory || directory.mkdirs())
         }
         val file = when (job.input.kind) {
+            ClipInputKind.PROJECT -> error("The saved project source checkpoint is missing.")
             ClipInputKind.LINK -> {
                 require(job.input.authorizedYoutube) { "Confirm authorization for this link before downloading." }
                 if (YoutubeMediaLink.isSupported(job.input.value)) {
@@ -470,10 +509,21 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
     }
 
     private suspend fun prepare(repo: ClipJobQueue, job: ClipQueueJob): AutoClipSource {
+        job.sourceSnapshot?.let { snapshot ->
+            val saved = withContext(Dispatchers.IO) { reviewStore(job).load() }
+            check(saved.source == null || saved.source == snapshot) { "Saved analysis source does not match this job." }
+            if (saved.lines.isNotEmpty() && (!job.refreshPlans || refreshQueueReview(saved, job.config).lines.isNotEmpty())) return snapshot
+            check(job.phase == ClipJobPhase.ANALYSIS) { "Saved analysis is unavailable." }
+            app.api.open(job.project)
+            check(snapshot.matches(app.api.get(job.project))) { "Saved source changed. Create a new job to analyze the changed video." }
+            check(File(job.localFile).isFile) { "The selected source file is missing." }
+            return snapshot
+        }
         // A completed transcript belongs to its saved analysis, not a mutable timeline.
         if (job.project.isNotBlank()) {
-            val saved = withContext(Dispatchers.IO) { AutoClipReviewStore.forProject(app.filesDir, job.project).load() }
-            if (saved.source != null && saved.lines.isNotEmpty()) return saved.source
+            val saved = withContext(Dispatchers.IO) { reviewStore(job).load() }
+            if (saved.source != null && saved.lines.isNotEmpty() &&
+                (!job.refreshPlans || refreshQueueReview(saved, job.config).lines.isNotEmpty())) return saved.source
         }
         val file = sourceFile(repo, job)
         var path = requireNotNull(repo.get(job.id)).project
@@ -508,7 +558,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
                 .put("trackId", track).put("start", 0.0).put("ranges", JSONArray().put(JSONArray().put(0.0).put(seconds))))
             app.api.save(path)
         }
-        val snapshot = AutoClipReviewStore.forProject(app.filesDir, path).load()
+        val snapshot = reviewStore(job, path).load()
         val candidate = snapshot.source ?: view.clips.firstOrNull { it.kind == ClipKind.Video }?.let { AutoClipSource.capture(view, it.id) }
         requireNotNull(candidate) { "No normal-speed source clip." }
         check(candidate.matches(view)) { "Saved source changed. Create a new job to analyze the changed video." }
@@ -525,9 +575,17 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
             acquisition = null
             path = requireNotNull(repo.get(job.id)).project
             if (requested != null) return@supervisorScope requested!!
+            if (job.sourceSnapshot != null) withContext(Dispatchers.IO) {
+                // Publish the new analysis pointer only once; retries and old
+                // completed jobs always use their own immutable analysis ID.
+                if (reviewStore(job).load().source == null) {
+                    require(job.phase == ClipJobPhase.ANALYSIS)
+                    AutoClipReviewStore.forProject(app.filesDir, path).save(seedProjectReview(job))
+                }
+            }
             if (job.refreshPlans) {
                 withContext(Dispatchers.IO) {
-                    val store = AutoClipReviewStore.forProject(app.filesDir, path)
+                    val store = reviewStore(job, path)
                     val previous = store.load()
                     val revised = refreshQueueReview(previous, job.config)
                     if (revised != previous) store.save(revised)
@@ -535,7 +593,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
                 repo.update(job.id) { it.copy(refreshPlans = false) }
             }
             if (requested != null) return@supervisorScope requested!!
-            val active = AutoClipViewModel(app, path, owner)
+            val active = AutoClipViewModel(app, path, owner, analysisId = job.reviewId.takeIf { it.isNotBlank() })
             vm = active
             controller = active
             val loaded = active.state.first { !it.running }
@@ -619,7 +677,13 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
             // Controller cancellation calls native cancel and waits for its terminal event.
             vm?.let { active ->
                 if (active.state.value.running) { active.cancel(); active.state.first { !it.running } }
-                try { if (active.state.value.source != null) active.flushReview() } finally { active.releaseQueueController() }
+                try {
+                    if (active.state.value.source != null) {
+                        active.flushReview()
+                        val reviewId = active.state.value.analysisId
+                        if (reviewId.isNotBlank()) repo.pinReview(job.id, reviewId)
+                    }
+                } finally { active.releaseQueueController() }
             }
             } finally {
             controller = null
@@ -632,6 +696,6 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
     }
 
     suspend fun review(job: ClipQueueJob): AutoClipState? = withContext(Dispatchers.IO) {
-        job.project.takeIf { it.isNotBlank() }?.let { runCatching { AutoClipReviewStore.forProject(app.filesDir, it).load() }.getOrNull() }
+        job.project.takeIf { it.isNotBlank() }?.let { runCatching { reviewStore(job, it).load() }.getOrNull() }
     }
 }
