@@ -10,8 +10,19 @@ internal data class MomentCandidate(val start: Double, val end: Double, val text
 internal fun findMoments(lines: List<SpeechLine>, duration: Double, target: Double = 45.0, limit: Int = 5): List<MomentCandidate> {
     require(duration.isFinite() && duration > 0 && target in 10.0..90.0 && limit in 1..6)
     val valid = lines.filter { it.text.isNotBlank() }
-    require(valid.all { it.start.isFinite() && it.end.isFinite() && it.start >= 0 && it.end > it.start && it.end <= duration + 0.001 })
-    require(valid.zipWithNext().all { (a, b) -> b.start >= a.start && b.end >= a.end })
+    // Native VAD can collapse a segment to a single source instant. Its
+    // words still contribute to surrounding candidates with a real span.
+    valid.forEachIndexed { index, line ->
+        require(line.start.isFinite() && line.end.isFinite() && line.start >= 0 &&
+            line.end >= line.start && line.end <= duration + 0.001) {
+            "Speech segment ${index + 1} has invalid timing (${line.start}–${line.end} s for a ${duration} s clip)."
+        }
+    }
+    valid.zipWithNext().forEachIndexed { index, (previous, next) ->
+        require(next.start >= previous.start && next.end >= previous.end) {
+            "Speech segments ${index + 1} and ${index + 2} are out of order."
+        }
+    }
     val hook = Regex("\\b(rahasia|ternyata|kenapa|mengapa|gimana|bagaimana|jangan|penting|gratis|pertama|tips|salah|wajib|harus|bayangkan|fakta|bahaya|why|how|secret|never|imagine|mistake)\\b", RegexOption.IGNORE_CASE)
     val ranked = mutableListOf<MomentCandidate>()
     for (i in valid.indices) {

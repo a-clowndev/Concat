@@ -115,3 +115,11 @@ Do not mark missing items verified because their UI or a stub exists. Prioritize
 ## 7. Reporting/checkpoints
 
 Use a concise status table and include the exact release link, test evidence, unresolved blockers, original UI regressions, defects fixed, and commit SHA. Distinguish physical ARM64, emulator, unit and CI checks. Keep working autonomously on independent tests/fixes; ask only when truly blocked by device authorization, protected credentials, or risk to user data.
+
+## 8. Physical Auto Clip checkpoint
+
+On the S20 FE SM-G780G (SDK 37, arm64-v8a), a locally built debug APK with the native engine imported a synthetic 91.917-second video, downloaded Tiny English from the app, and ran local Whisper. The first run reproduced a ranking failure: segment 9 had start and end both at 14.95 seconds. The fix accepts point segments inside real candidate spans and preserves their words. The focused harness passed 11 moment checks and 4 source-range checks.
+
+The rebuilt APK ranked two moments. Appending the first increased the timeline from 01:31 to 02:02. The second candidate stayed available in the same review. Appending it without reranking or retranscribing increased the timeline to 02:38, and the UI marked the second candidate as added. This verifies consecutive appends within one review session. It does not verify restoring the review after process death, reopening the final timeline, or exporting it. The APK was locally debug-signed; CI production signing and release APKs require separate verification.
+
+Remaining F001–F019 work is tracked in section 6. Continue on this branch and test each completed feature on the physical device before marking it done.

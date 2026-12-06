@@ -118,7 +118,10 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                 state.update { it.copy(running = false, candidates = result,
                     error = if (result.isEmpty()) "No moments match this duration. Try a shorter target." else null) }
             } catch (e: CancellationException) { throw e }
-            catch (e: Exception) { state.update { it.copy(running = false, error = "Invalid speech timing.") } }
+            catch (e: IllegalArgumentException) {
+                state.update { it.copy(running = false, error = e.message ?: "Invalid speech timing.") }
+            }
+            catch (e: Exception) { state.update { it.copy(running = false, error = "Could not rank moments.") } }
         }
     }
 

@@ -20,5 +20,12 @@ fun main() {
     )
     val longMoment = findMoments(longSpeech, 120.0, 90.0, 1).single()
     check(longMoment.start == 0.0 && longMoment.end == 90.0)
-    println("Moment finder: 10 checks passed")
+    val withPointSegment = listOf(
+        SpeechLine(0.0, 14.95, "Here is the introduction."),
+        SpeechLine(14.95, 14.95, "Why?"),
+        SpeechLine(14.95, 30.0, "Here is the answer."),
+    )
+    val surrounding = findMoments(withPointSegment, 30.0, 30.0, 1).single()
+    check(surrounding.start == 0.0 && surrounding.end == 30.0 && "Why?" in surrounding.text)
+    println("Moment finder: 11 checks passed")
 }
