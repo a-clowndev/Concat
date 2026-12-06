@@ -1,0 +1,31 @@
+format = 1
+
+[caption]
+id = "concat.editorial"
+name_key = "captionStyle.editorial"
+[caption.names]
+en = "Editorial serif"
+id = "Serif editorial"
+
+[caption.samples]
+en = "Thoughtful\neditorial type"
+id = "Tipografi\neditorial"
+
+[layout]
+chars_per_line = 34
+lines = 2
+max_seconds = 4.0
+
+[look]
+font_family = "Noto Serif"
+font_weight = 650
+color = "#fff2dc"
+outline = "#241b13"
+outline_width = 0.004
+shadow = true
+
+[words.spoken]
+color = "#ffd08c"
+
+[words.keyword]
+color = "#ffe6a7"

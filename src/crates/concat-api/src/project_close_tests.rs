@@ -35,6 +35,7 @@ fn new_project(api: &mut Api, scratch: &tempfile::TempDir, name: &str) -> String
     answered(api.dispatch(Request::ProjectCreate {
         location: scratch.path().to_string_lossy().into_owned(),
         name: name.to_owned(),
+        temporary: false,
         video: None,
     }));
     scratch.path().join(name).to_string_lossy().into_owned()

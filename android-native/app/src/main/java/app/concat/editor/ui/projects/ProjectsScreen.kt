@@ -312,7 +312,7 @@ fun ProjectsScreen(
         }
         item(span = { GridItemSpan(maxLineSpan) }) {
             OutlinedButton(onClick = onQueue, modifier = Modifier.fillMaxWidth()) {
-                Text("AI Clip queue · " + queuedJobs.count { it.status == app.concat.editor.ai.jobs.ClipJobStatus.WAITING || it.status == app.concat.editor.ai.jobs.ClipJobStatus.RUNNING } + " active / waiting")
+                Text("AI Clip queue · " + queuedJobs.count { it.status == app.concat.editor.ai.jobs.ClipJobStatus.WAITING || it.status in app.concat.editor.ai.jobs.activeClipStatuses } + " active / waiting")
             }
         }
         item(span = { GridItemSpan(maxLineSpan) }) {

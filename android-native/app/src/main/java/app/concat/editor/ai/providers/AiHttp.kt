@@ -5,7 +5,8 @@ package app.concat.editor.ai.providers
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
-import java.net.URL
+import java.net.URI
+import java.net.Proxy
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
@@ -21,7 +22,15 @@ object AiHttp {
             val ref = AtomicReference<HttpURLConnection>()
             val future = executor.submit {
                 try {
-                    val con = URL(url).openConnection() as HttpURLConnection
+                    val uri = URI(url)
+                    // The manifest permits cleartext for opted-in private AI endpoints only;
+                    // recheck at the last outbound transport seam, never proxy private HTTP.
+                    require(uri.host != null && uri.userInfo == null && uri.rawFragment == null &&
+                        (uri.scheme == "https" || uri.scheme == "http" && isPrivateAiHost(uri.host))) {
+                        "Only HTTPS or a private AI endpoint is permitted."
+                    }
+                    val con = (if (uri.scheme == "http") uri.toURL().openConnection(Proxy.NO_PROXY)
+                        else uri.toURL().openConnection()) as HttpURLConnection
                     ref.set(con)
                     if (!cont.isActive) { con.disconnect(); return@submit }
                     try {

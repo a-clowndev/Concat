@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.dp
 import app.concat.editor.ai.providers.AiPlan
 import app.concat.editor.api.CaptionStyleCard
 import app.concat.editor.R
+import app.concat.editor.media.PixabayCredentials
 import app.concat.editor.concat
 import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.theme.ConcatType
@@ -76,18 +77,49 @@ private fun OptionToggle(label: String, checked: Boolean, enabled: Boolean, chan
 
 @Composable
 internal fun ClipRenderOptions(options: BatchOptions, enabled: Boolean, change: (BatchOptions) -> Unit, onGallery: () -> Unit, onStock: () -> Unit, previewSource: String? = null,
-    previewTitle: String = "", previewCaption: String = "") {
+    previewTitle: String = "", previewCaption: String = "", previewOffset: Double = 0.0) {
     val app = LocalContext.current.applicationContext.concat
     val locale = LocalContext.current.resources.configuration.locales[0].language
     var styles by remember { mutableStateOf(emptyList<CaptionStyleCard>()) }
     LaunchedEffect(locale) { styles = runCatching { app.api.captionStyles(locale) }.getOrDefault(emptyList()) }
-    ClipCompositionPreview(options, previewSource, previewTitle, previewCaption)
+    val context = LocalContext.current
+    val stockCredentials = remember { PixabayCredentials(context) }
+    var stockSetup by remember { mutableStateOf(false) }
+    var stockKeySaved by remember { mutableStateOf(stockCredentials.hasKey()) }
+    var stockError by remember { mutableStateOf(false) }
+    if (stockSetup) {
+        var key by remember { mutableStateOf("") }
+        AlertDialog(onDismissRequest = { stockSetup = false }, title = { Text(stringResource(R.string.phoneAiClip_autoStock)) },
+            text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(stringResource(R.string.phoneAiClip_autoStockConsent), color = ConcatColors.fg)
+                TextButton(onClick = {
+                    runCatching { context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW,
+                        android.net.Uri.parse("https://pixabay.com/service/license-summary/"))) }
+                }) { Text(stringResource(R.string.phoneAiClip_contentLicense)) }
+                OutlinedTextField(key, { key = it.take(200) }, label = { Text(stringResource(R.string.phoneAiClip_yourPixabayApiKey)) },
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(), singleLine = true)
+                if (stockError) Text(stringResource(R.string.phoneAiClip_stockKeyError), color = ConcatColors.warn)
+                if (stockKeySaved) Text(stringResource(R.string.phoneAiClip_stockKeySaved), color = ConcatColors.fgMuted)
+            } }, confirmButton = {
+                TextButton(enabled = key.isNotBlank() || stockKeySaved, onClick = {
+                    runCatching {
+                        if (key.isNotBlank()) stockCredentials.save(key)
+                        check(stockCredentials.get().isNotBlank())
+                        stockKeySaved = true; stockError = false; stockSetup = false
+                        change(options.copy(stockBroll = true))
+                    }.onFailure { stockError = true }
+                }) { Text(stringResource(R.string.phoneAiClip_enableAutoStock)) }
+            }, dismissButton = {
+                TextButton(onClick = { stockSetup = false }) { Text(stringResource(R.string.phoneAiClip_cancel)) }
+            })
+    }
+    ClipCompositionPreview(options, previewSource, previewTitle, previewCaption, previewOffset, enabled)
     ClipOptionChoices(stringResource(R.string.phoneAiClip_canvas), listOf("portrait" to "9:16", "landscape" to "16:9", "square" to "1:1", "source" to stringResource(R.string.phoneAiClip_original)), options.aspect, enabled) { change(options.copy(aspect = it)) }
-    ClipOptionChoices(stringResource(R.string.phoneAiClip_reframe), listOf("fit" to stringResource(R.string.phoneAiClip_fullFrame), "cover" to stringResource(R.string.phoneAiClip_centerFill), "face" to stringResource(R.string.phoneAiClip_followFace), "dominant" to stringResource(R.string.phoneAiClip_dominantFaces)), options.reframe, enabled) { change(options.copy(reframe = it)) }
+    ClipOptionChoices(stringResource(R.string.phoneAiClip_reframe), listOf("fit" to stringResource(R.string.phoneAiClip_fullFrame), "cover" to stringResource(R.string.phoneAiClip_centerFill), "face" to stringResource(R.string.phoneAiClip_followFace), "dominant" to stringResource(R.string.phoneAiClip_activeSpeaker)), options.reframe, enabled) { change(options.copy(reframe = it)) }
     OptionToggle(stringResource(R.string.phoneAiClip_transcriptCaptions), options.captions, enabled) { change(options.copy(captions = it)) }
     if (options.captions) {
         if (styles.isNotEmpty() && enabled) CaptionStyleCards(styles, options.style) { change(options.copy(style = it)) }
-        else ClipOptionChoices(stringResource(R.string.phoneAiClip_captionStyle), listOf("classic", "highlight", "karaoke", "pop", "flash", "box", "subtle").map { "concat." + it to it },
+        else ClipOptionChoices(stringResource(R.string.phoneAiClip_captionStyle), listOf("classic", "highlight", "karaoke", "pop", "flash", "box", "subtle", "citrus", "electric", "editorial", "paper").map { "concat." + it to it },
             options.style, enabled) { change(options.copy(style = it)) }
         ClipOptionChoices(stringResource(R.string.phoneAiClip_position), listOf("bottom", "middle", "top").map { it to it }, options.placement, enabled) { change(options.copy(placement = it)) }
         ClipOptionChoices(stringResource(R.string.phoneAiClip_wordsOnScreen), CAPTION_LAYOUTS.map { it.first to stringResource(it.second) }, options.captionLayout, enabled) { change(options.copy(captionLayout = it)) }
@@ -113,6 +145,13 @@ internal fun ClipRenderOptions(options: BatchOptions, enabled: Boolean, change: 
         }
     }
     OptionToggle(stringResource(R.string.phoneAiClip_automaticSpokenKeywordIntervalPlacements), options.autoBroll, enabled) { change(options.copy(autoBroll = it)) }
+    OptionToggle(stringResource(R.string.phoneAiClip_autoStock), options.stockBroll, enabled) {
+        if (it) { stockKeySaved = stockCredentials.hasKey(); stockError = false; stockSetup = true } else change(options.copy(stockBroll = false))
+    }
+    if (options.stockBroll) {
+        Text(stringResource(R.string.phoneAiClip_autoStockSummary), style = ConcatType.label, color = ConcatColors.fgMuted)
+        TextButton(enabled = enabled, onClick = { stockKeySaved = stockCredentials.hasKey(); stockError = false; stockSetup = true }) { Text(stringResource(R.string.phoneAiClip_saveStockKey)) }
+    }
     OptionToggle(stringResource(R.string.phoneAiClip_bRollSweepTransition), options.brollTransition, enabled) { change(options.copy(brollTransition = it)) }
     ClipOptionChoices(stringResource(R.string.phoneAiClip_mp4Resolution), listOf(480, 720, 1080, 1440, 2160).map { it.toString() to "${it}p" }, options.resolution.toString(), enabled) { change(options.copy(resolution = it.toInt())) }
     ClipOptionChoices(stringResource(R.string.phoneAiClip_frameRate), listOf(0, 24, 25, 30, 50, 60).map { it.toString() to if (it == 0) stringResource(R.string.phoneAiClip_original) else "${it} fps" }, options.fps.toString(), enabled) { change(options.copy(fps = it.toInt())) }
@@ -121,9 +160,23 @@ internal fun ClipRenderOptions(options: BatchOptions, enabled: Boolean, change: 
 
 /** A composition estimate over a real media frame, not a substitute for native render. */
 @Composable
-private fun ClipCompositionPreview(options: BatchOptions, source: String?, title: String, caption: String) {
+private fun ClipCompositionPreview(options: BatchOptions, source: String?, title: String, caption: String, offset: Double, enabled: Boolean) {
     val context = LocalContext.current
-    val bitmap by produceState<Bitmap?>(null, source) {
+    val app = context.applicationContext.concat
+    var request by remember(source, offset, options, title, caption) { mutableIntStateOf(0) }
+    var nativeFrame by remember(source, offset, options, title, caption) { mutableStateOf<Bitmap?>(null) }
+    var nativeRunning by remember(source, offset, options, title, caption) { mutableStateOf(false) }
+    var nativeError by remember(source, offset, options, title, caption) { mutableStateOf(false) }
+    LaunchedEffect(request, source, offset, options, title, caption) {
+        if (request == 0 || source == null) return@LaunchedEffect
+        nativeRunning = true; nativeError = false
+        try {
+            nativeFrame = renderAiClipNativePreview(app, source, offset, options, title, caption)
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) { nativeError = true }
+        finally { nativeRunning = false }
+    }
+    val bitmap by produceState<Bitmap?>(null, source, offset) {
         value = null
         if (source != null) value = withContext(Dispatchers.IO) {
             runCatching {
@@ -132,8 +185,8 @@ private fun ClipCompositionPreview(options: BatchOptions, source: String?, title
                     if (source.startsWith("content://")) retriever.setDataSource(context, Uri.parse(source))
                     else retriever.setDataSource(source)
                     if (android.os.Build.VERSION.SDK_INT >= 27)
-                        retriever.getScaledFrameAtTime(500_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 640, 640)
-                    else retriever.getFrameAtTime(500_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { original ->
+                        retriever.getScaledFrameAtTime((offset * 1_000_000).toLong() + 500_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 640, 640)
+                    else retriever.getFrameAtTime((offset * 1_000_000).toLong() + 500_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { original ->
                         val scale = minOf(1f, 640f / maxOf(original.width, original.height))
                         val small = Bitmap.createScaledBitmap(original, (original.width * scale).toInt().coerceAtLeast(1),
                             (original.height * scale).toInt().coerceAtLeast(1), true)
@@ -158,9 +211,16 @@ private fun ClipCompositionPreview(options: BatchOptions, source: String?, title
                     contentScale = if (options.reframe == "fit" && !options.zoom && !options.hookZoom) ContentScale.Fit else ContentScale.Crop)
             }
             if (bitmap == null) Text(stringResource(R.string.phoneAiClip_sampleLayout), color = Color.White, modifier = Modifier.align(Alignment.Center))
-            if (options.title) Text(title.ifBlank { "Opening title" }.take(48), fontSize = 13.sp,
-                color = Color.White, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
-                modifier = Modifier.align(Alignment.TopCenter).padding(8.dp).background(Color.Black.copy(alpha = .65f)).padding(4.dp))
+            if (options.title) {
+                val treatment = openingTitleTreatment(options.style)
+                val shownTitle = title.ifBlank { "Opening title" }.take(48).let { if (treatment.uppercase) it.uppercase() else it }
+                Text(shownTitle, fontSize = 13.sp,
+                    color = Color(android.graphics.Color.parseColor(treatment.textColor)), fontWeight = FontWeight.Bold,
+                    fontFamily = if (treatment.font.contains("Serif")) androidx.compose.ui.text.font.FontFamily.Serif else androidx.compose.ui.text.font.FontFamily.Default,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.align(Alignment.TopCenter).padding(top = 34.dp, start = 8.dp, end = 8.dp)
+                        .background(treatment.plate?.let { Color(android.graphics.Color.parseColor(it)) } ?: Color.Black.copy(alpha = .65f)).padding(4.dp))
+            }
             if (options.watermark.isNotBlank()) Text(options.watermark.take(24), color = Color.White,
                 fontSize = 10.sp, modifier = Modifier.align(Alignment.TopEnd).padding(top = 36.dp, end = 5.dp)
                     .background(Color.Black.copy(alpha = .65f)).padding(3.dp))
@@ -181,6 +241,18 @@ private fun ClipCompositionPreview(options: BatchOptions, source: String?, title
         }
     }
     Text(if (bitmap != null) stringResource(R.string.phoneAiClip_sourceFrameWithEstimatedOverlays) else stringResource(R.string.phoneAiClip_sourcePreviewIsAvailableAfter), color = ConcatColors.fgMuted)
+    if (source != null && !source.startsWith("content://") && java.io.File(source).isFile) {
+        OutlinedButton(enabled = enabled && !nativeRunning, onClick = { request++ }, modifier = Modifier.fillMaxWidth()) {
+            Text(stringResource(R.string.phoneAiClip_nativeSample))
+        }
+        if (nativeRunning) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (nativeError) Text(stringResource(R.string.phoneAiClip_nativeSampleError), color = ConcatColors.warn)
+        nativeFrame?.let {
+            Text(stringResource(R.string.phoneAiClip_nativeSampleExplanation), color = ConcatColors.fgMuted)
+            Image(it.asImageBitmap(), contentDescription = stringResource(R.string.phoneAiClip_nativeSample),
+                modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp), contentScale = ContentScale.Fit)
+        }
+    }
 }
 
 @Composable
@@ -211,6 +283,7 @@ internal fun MomentCorrectionDialog(moment: MomentCandidate, actual: MomentCandi
             }
             if (picked != null) {
                 OutlinedTextField(text, { text = it.take(200) }, label = { Text(stringResource(R.string.phoneAiClip_correctText)) }, modifier = Modifier.fillMaxWidth())
+                Text(stringResource(R.string.phoneAiClip_correctedWordTiming), color = ConcatColors.fgMuted, style = ConcatType.label)
                 Row {
                     TextButton(onClick = { picked?.let { corrections = corrections + (it to text) }; picked = null }) { Text(stringResource(R.string.phoneAiClip_apply)) }
                     TextButton(onClick = { picked?.let { corrections = corrections + (it to "") }; picked = null }) { Text(stringResource(R.string.phoneAiClip_removeWord)) }

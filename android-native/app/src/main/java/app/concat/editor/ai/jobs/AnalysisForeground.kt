@@ -7,7 +7,9 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-data class AnalysisProgress(val owner: String, val stage: String, val progress: Float)
+data class AnalysisProgress(val owner: String, val stage: String, val progress: Float,
+    val jobId: String? = null, val jobName: String? = null, val waiting: Int = 0,
+    val background: Boolean = true, val stopping: Boolean = false)
 
 /** A single, process-wide foreground analysis lease. Never close a live native source session. */
 class AnalysisForeground(private val context: Context) {
@@ -28,9 +30,28 @@ class AnalysisForeground(private val context: Context) {
         }
     }
 
+    /** A short visible preview serializes with analysis/export without starting
+     * a background service. The UI owner must cancel and finish in finally. */
+    @Synchronized fun beginPreview(owner: String, cancel: () -> Unit): Boolean {
+        if (mutable.value != null) return false
+        mutable.value = AnalysisProgress(owner, "Preparing preview", 0f, background = false)
+        cancelAction = cancel
+        return true
+    }
+
     @Synchronized fun update(owner: String, stage: String, progress: Float) {
-        if (mutable.value?.owner == owner) mutable.value =
-            AnalysisProgress(owner, stage, progress.coerceIn(0f, 1f))
+        if (mutable.value?.owner == owner && mutable.value?.stopping == false) mutable.value =
+            mutable.value!!.copy(stage = stage, progress = progress.coerceIn(0f, 1f))
+    }
+
+    @Synchronized fun describe(owner: String, jobId: String?, jobName: String?, waiting: Int) {
+        val current = mutable.value ?: return
+        if (current.owner == owner) mutable.value = current.copy(jobId = jobId, jobName = jobName, waiting = waiting,
+            stopping = current.stopping && current.jobId == jobId)
+    }
+
+    @Synchronized fun stopping(owner: String, stage: String) {
+        if (mutable.value?.owner == owner) mutable.value = mutable.value!!.copy(stage = stage, stopping = true)
     }
 
     @Synchronized fun finish(owner: String) {
@@ -40,8 +61,8 @@ class AnalysisForeground(private val context: Context) {
         }
     }
 
-    fun cancel() {
-        val action = synchronized(this) { cancelAction }
+    fun cancel(owner: String? = null) {
+        val action = synchronized(this) { cancelAction.takeIf { owner == null || mutable.value?.owner == owner } }
         action?.invoke()
     }
 }

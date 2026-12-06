@@ -67,6 +67,10 @@ pub enum Request {
         /// Frame and rate; 1080p at 30 when absent.
         #[serde(default)]
         video: Option<VideoSettings>,
+        /// Open a scratch project without changing the user's recent-projects list.
+        /// Its folder is still owned and cleaned up by the caller.
+        #[serde(default)]
+        temporary: bool,
     },
     /// Opens a project folder. Opening one already open returns its state
     /// as it stands, edits and all.

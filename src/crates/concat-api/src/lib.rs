@@ -466,7 +466,13 @@ impl Api {
                 location,
                 name,
                 video,
-            } => view(self.create(&location, &name, video.unwrap_or_default())?),
+                temporary,
+            } => view(self.create_with_recents(
+                &location,
+                &name,
+                video.unwrap_or_default(),
+                !temporary,
+            )?),
             Request::ProjectOpen { path } => view(self.open(&path)?),
             Request::ProjectClose { path, save } => {
                 self.close(&path, save)?;
@@ -693,6 +699,19 @@ impl Api {
         name: &str,
         video: VideoSettings,
     ) -> Result<EditorView, ApiError> {
+        self.create_with_recents(location, name, video, true)
+    }
+
+    /// A temporary render session uses the same editor and disk format, but must
+    /// not enter recents: even a subsequently deleted entry can displace a real
+    /// project from the bounded list.
+    fn create_with_recents(
+        &mut self,
+        location: &str,
+        name: &str,
+        video: VideoSettings,
+        remember: bool,
+    ) -> Result<EditorView, ApiError> {
         self.writable(location)?;
         let frame = video.doc().map_err(ApiError::invalid)?;
         let info = projects::create(
@@ -706,7 +725,7 @@ impl Api {
         )
         .map_err(ApiError::failed)?;
         let path = info.path.clone();
-        let view = self.adopt(info)?;
+        let view = self.adopt(info, remember)?;
         // The colour the timeline is output in is the document's, not the
         // manifest's.
         if frame.color != dm::ColorSpace::Sdr
@@ -724,12 +743,12 @@ impl Api {
             return Ok(view_of(session, None));
         }
         let info = projects::open(path).map_err(ApiError::failed)?;
-        self.adopt(info)
+        self.adopt(info, true)
     }
 
-    /// Opens a session on a project the host just described and puts it at
-    /// the front of the recents list.
-    fn adopt(&mut self, info: ProjectInfo) -> Result<EditorView, ApiError> {
+    /// Opens a session on a project the host just described; optionally puts it
+    /// at the front of the recents list.
+    fn adopt(&mut self, info: ProjectInfo, remember: bool) -> Result<EditorView, ApiError> {
         if let Err(refusal) = self.open.claim(&info.path, Holder::Api) {
             // A window holding it is the case an agent meets: say how to
             // go through that window instead of around it.
@@ -754,7 +773,9 @@ impl Api {
         };
         // Recents are a convenience for the launch screen; a machine whose
         // config folder cannot be written still edits.
-        let _ = projects::remember(&self.dirs.config, &info);
+        if remember {
+            let _ = projects::remember(&self.dirs.config, &info);
+        }
         let view = view_of(&session, None);
         self.sessions.insert(key_of(&info.path), session);
         Ok(view)
@@ -855,7 +876,7 @@ impl Api {
             .collect::<Result<Vec<SlotFill>, ApiError>>()?;
         let info =
             templates::instantiate(template, location, name, fills).map_err(ApiError::failed)?;
-        self.adopt(info)
+        self.adopt(info, true)
     }
 
     /// [`Request::TemplateSave`].
@@ -2874,6 +2895,7 @@ mod tests {
         ok(api.dispatch(Request::ProjectCreate {
             location: location.clone(),
             name: name.to_owned(),
+            temporary: false,
             video: None,
         }));
         scratch.path().join(name).to_string_lossy().into_owned()
@@ -2960,6 +2982,45 @@ mod tests {
     }
 
     #[test]
+    fn temporary_project_does_not_change_the_recent_projects_file() {
+        let (mut api, scratch, _) = api();
+        // Fill the same bounded list used by the real launch screen. Even a
+        // transient remember+forget would permanently lose its oldest project.
+        for index in 0..40 {
+            let path = project(&mut api, &scratch, &format!("Real-{index}"));
+            ok(api.dispatch(Request::ProjectClose { path, save: false }));
+        }
+        let list_file = api.dirs.config.join("recents.json");
+        let original = std::fs::read(&list_file).expect("real recents are written");
+        let location = scratch.path().to_string_lossy().into_owned();
+        let normal: Request = serde_json::from_value(json!({
+            "method": "project.create", "location": location, "name": "Real"
+        })).expect("older callers still read");
+        assert!(matches!(normal, Request::ProjectCreate { temporary: false, .. }));
+        let temporary: Request = serde_json::from_value(json!({
+            "method": "project.create", "location": location, "name": "Preview", "temporary": true
+        })).expect("temporary request");
+        let created = view(ok(api.dispatch(temporary)));
+        assert_eq!(created.settings.name, "Preview");
+        let path = scratch.path().join("Preview").to_string_lossy().into_owned();
+        ok(api.dispatch(Request::ProjectGet { path: path.clone() }));
+        assert_eq!(std::fs::read(&list_file).expect("recents are intact"), original);
+        ok(api.dispatch(Request::ProjectClose { path: path.clone(), save: false }));
+        std::fs::remove_dir_all(&path).expect("scratch folder is owned by caller");
+        assert_eq!(std::fs::read(&list_file).expect("recents are intact"), original);
+        assert_eq!(api.recents().len(), 40);
+        assert!(api.recents().iter().any(|entry| entry.name == "Real-0"));
+        let collision = err(api.dispatch(Request::ProjectCreate {
+            location,
+            name: "Real-0".to_owned(),
+            temporary: true,
+            video: None,
+        }));
+        assert_eq!(collision.code, ErrorCode::Failed);
+        assert_eq!(std::fs::read(&list_file).expect("recents are intact"), original);
+    }
+
+    #[test]
     fn create_edit_save_and_reopen_round_trip() {
         let (mut api, scratch, _) = api();
         let location = scratch.path().join("projects");
@@ -2969,6 +3030,7 @@ mod tests {
         let created = view(ok(api.dispatch(Request::ProjectCreate {
             location: location.clone(),
             name: "Round trip".to_owned(),
+            temporary: false,
             video: Some(VideoSettings {
                 canvas: None,
                 width: 1080,
@@ -3487,7 +3549,11 @@ mod tests {
                 "concat.pop",
                 "concat.flash",
                 "concat.box",
-                "concat.subtle"
+                "concat.subtle",
+                "concat.citrus",
+                "concat.electric",
+                "concat.editorial",
+                "concat.paper"
             ]
         );
         assert_eq!(styles[1]["name"], "Highlight");
@@ -3626,6 +3692,7 @@ mod tests {
         let create = || Request::ProjectCreate {
             location: location.clone(),
             name: "Twice".to_owned(),
+            temporary: false,
             video: None,
         };
         ok(api.dispatch(create()));
@@ -3944,6 +4011,7 @@ mod tests {
         let refused = err(api.dispatch(Request::ProjectCreate {
             location: outside.clone(),
             name: "Out".to_owned(),
+            temporary: false,
             video: None,
         }));
         assert_eq!(refused.code, ErrorCode::Refused);
@@ -3952,6 +4020,7 @@ mod tests {
         ok(api.dispatch(Request::ProjectCreate {
             location: inside.clone(),
             name: "In".to_owned(),
+            temporary: false,
             video: None,
         }));
         let path = format!("{inside}/In");

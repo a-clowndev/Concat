@@ -42,6 +42,8 @@ import app.concat.editor.ai.providers.Kata
 import app.concat.editor.ai.providers.runAiPlan
 import app.concat.editor.concat
 import app.concat.editor.media.StripKey
+import app.concat.editor.media.PixabayCredentials
+import app.concat.editor.media.PixabayStock
 import app.concat.editor.media.sourceVideoFormat
 import app.concat.editor.export.ExportState
 import app.concat.editor.export.ExportChoice
@@ -96,6 +98,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
     private val owner = externalOwner ?: UUID.randomUUID().toString()
     private val remoteRoot = File(application.filesDir, "auto-clip-remote")
     private val workRoot = File(application.cacheDir, "auto-clip-remote")
+    private val pcmRoot = File(application.filesDir, "auto-clip-pcm")
     private val store = AutoClipReviewStore.forProject(application.filesDir, path)
     private val disk = Mutex()
     val state = MutableStateFlow(AutoClipState(running = true, stage = "Loading review"))
@@ -105,6 +108,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
     @Volatile private var batchCancel = false
     private var batchExporting = false
     private var localCacheKey: String? = null
+    private var remotePcm: File? = null
 
     init {
         viewModelScope.launch {
@@ -116,7 +120,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         viewModelScope.launch { api.rawEvents.collect { tracker.offer(it) } }
         viewModelScope.launch {
             state.collect { current ->
-                if (current.running) foreground.update(owner, current.stage, current.progress)
+                if (externalOwner == null && current.running) foreground.update(owner, current.stage, current.progress)
                 else if (externalOwner == null) foreground.finish(owner)
             }
         }
@@ -318,27 +322,53 @@ internal class AutoClipViewModel(application: Application, private val path: Str
             workRoot.mkdirs()
             java.nio.file.Files.createTempDirectory(workRoot.toPath(), "audio-").toFile()
         }
-        val pcm = File(work, "source.pcm")
         val chunk = File(work, "chunk.pcm")
         val resume = File(remoteRoot, snapshot.resumeToken)
         try {
-            withContext(Dispatchers.IO) {
-                pcm.outputStream().buffered().use { output ->
-                    var from = 0.0
-                    while (from < source.length - 0.00001) {
-                        currentCoroutineContext().ensureActive()
-                        check(source.matches(api.get(path))) { "Source changed during audio decode." }
-                        val count = minOf(60.0, source.length - from)
-                        api.captionsAudioChunk(path, source.clip, from, count, chunk.absolutePath)
-                        check(chunk.length() == kotlin.math.round(count * 16000).toLong() * 4) { "Incomplete decoded audio window." }
-                        chunk.inputStream().use { it.copyTo(output) }
-                        from += count
-                        state.update { it.copy(stage = "Decoding source audio", progress = (from / source.length).toFloat()) }
-                    }
+            val pcm = withContext(Dispatchers.IO) {
+                val file = File(source.path).let { if (it.isAbsolute) it else File(path, source.path) }
+                val key = app.transcriptCache.key(file, source, "pcm-f32-16000-v1", "")
+                pcmRoot.mkdirs()
+                val cached = File(pcmRoot, "$key.pcm")
+                val expected = kotlin.math.round(source.length * 16000).toLong() * 4
+                if (cached.isFile && cached.length() == expected) {
+                    cached.setLastModified(System.currentTimeMillis())
+                    state.update { it.copy(stage = "Reusing decoded audio", progress = 1f) }
+                    return@withContext cached
                 }
-                check(pcm.length() > 0)
-                resume.mkdirs()
+                val partial = File(pcmRoot, "$key.part")
+                val cutoff = System.currentTimeMillis() - 24L * 3600 * 1000
+                var budget = 512L * 1024 * 1024 - expected
+                pcmRoot.listFiles().orEmpty().filter { it.isFile && it != cached && it != partial }
+                    .sortedByDescending { it.lastModified() }.forEach {
+                        budget -= it.length()
+                        if (budget < 0 || it.lastModified() < cutoff || it.extension == "part") it.delete()
+                    }
+                check(pcmRoot.usableSpace > expected + 16L * 1024 * 1024) { "Not enough storage for decoded audio." }
+                try {
+                    partial.outputStream().buffered().use { output ->
+                        var from = 0.0
+                        while (from < source.length - 0.00001) {
+                            currentCoroutineContext().ensureActive()
+                            check(source.matches(api.get(path))) { "Source changed during audio decode." }
+                            val count = minOf(60.0, source.length - from)
+                            api.captionsAudioChunk(path, source.clip, from, count, chunk.absolutePath)
+                            check(chunk.length() == kotlin.math.round(count * 16000).toLong() * 4) { "Incomplete decoded audio window." }
+                            chunk.inputStream().use { it.copyTo(output) }
+                            from += count
+                            state.update { it.copy(stage = "Decoding source audio", progress = (from / source.length).toFloat()) }
+                        }
+                    }
+                    check(partial.length() == expected) { "Incomplete decoded audio." }
+                    check(app.transcriptCache.key(file, source, "pcm-f32-16000-v1", "") == key) { "Source changed during audio decode." }
+                    currentCoroutineContext().ensureActive()
+                    java.nio.file.Files.move(partial.toPath(), cached.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                    cached
+                } finally { partial.delete() }
             }
+            remotePcm = pcm
+            resume.mkdirs()
             return withContext(AiWaitContext { stage -> state.update { it.copy(stage = stage) } }) {
                 runAiPlan(plan.copy(fallbackLocal = false), "Local speech",
                     local = { error("Remote plan required.") },
@@ -373,7 +403,11 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                 val provider = result.source + if (result.route?.isGeminiEstimatedTiming == true) " (estimated timing)" else ""
                 state.update { it.copy(lines = result.value, transcriptProvider = provider) }
                 checkpoint()
-                withContext(Dispatchers.IO) { File(remoteRoot, snapshot.resumeToken).deleteRecursively() }
+                withContext(Dispatchers.IO) {
+                    File(remoteRoot, snapshot.resumeToken).deleteRecursively()
+                    remotePcm?.delete()
+                    remotePcm = null
+                }
                 completeTranscript(result.value, provider)
             } catch (e: CancellationException) {
                 afterTranscript = null
@@ -577,6 +611,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                 val rateDen = if (options.fps > 0) 1L else checkNotNull(format).rateDen
                 val ranges = planMomentAppend(source, rateNum.toDouble() / rateDen, 0.0, chosen, review.trims)
                 var completed = 0
+                val usedStockIds = mutableSetOf<Long>()
                 for (range in ranges) {
                     if (batchCancel) break
                     state.update { it.copy(stage = "Batch project ${completed + 1}/${ranges.size}", progress = completed.toFloat() / ranges.size) }
@@ -623,7 +658,35 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                     runCatching { JSONObject(File(asset + ".source.json").readText()).optString("tags") }.getOrDefault("")
                                 }
                             }
-                            val slots = planBroll(options.assets, clip.duration, cues, options.autoBroll, completed, spoken, labels)
+                            val notes = mutableListOf<String>()
+                            val stockSlots = mutableListOf<BrollSlot>()
+                            if (options.stockBroll) {
+                                val key = runCatching { PixabayCredentials(app).get() }.getOrDefault("")
+                                if (key.isBlank()) notes += "Automatic Pixabay B-roll skipped: no saved API key."
+                                else {
+                                    val search = stockSearchSlots(spoken, clip.duration)
+                                    for ((index, suggestion) in search.withIndex()) {
+                                        if (batchCancel) throw CancellationException("Batch paused")
+                                        currentCoroutineContext().ensureActive()
+                                        state.update { it.copy(stage = "B-roll: ${index + 1}/${search.size} · ${suggestion.query}") }
+                                        try {
+                                            val cache = File(app.cacheDir, "pixabay-queries")
+                                            val stock = PixabayStock.choose(PixabayStock.search(key, suggestion.query, cache),
+                                                suggestion.query, suggestion.duration, usedStockIds) ?: continue
+                                            val asset = PixabayStock.downloadAsset(stock, app.mediaDir, cache)
+                                            usedStockIds += stock.id
+                                            stockSlots += BrollSlot(suggestion.at, suggestion.duration, asset.absolutePath)
+                                        } catch (e: CancellationException) { throw e }
+                                        catch (_: Exception) {
+                                            notes += "Some automatic stock B-roll was skipped; check the Pixabay key, connection and quota."
+                                            break
+                                        }
+                                    }
+                                }
+                                if (stockSlots.isEmpty() && notes.isEmpty()) notes += "No relevant automatic stock B-roll found."
+                            }
+                            val slots: List<BrollSlot> = if (stockSlots.isNotEmpty()) stockSlots else
+                                planBroll(options.assets, clip.duration, cues, options.autoBroll, completed, spoken, labels)
                             if (slots.isNotEmpty()) {
                                 val newLane = api.apply(created, Commands.addTrack(bottom = false))
                                 val laneId = newLane.createdId ?: newLane.tracks.last().id
@@ -640,6 +703,11 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                     val length = kotlin.math.floor(minOf(slot.duration, clip.duration - at, broll.duration) * output.fps) / output.fps
                                     require(length >= 1.0 / output.fps) { "B-roll is too short." }
                                     val edits = mutableListOf(Commands.updateClip(broll.id, JSONObject().put("muted", true).put("volume", 0.0)))
+                                    withOverlay.mediaOf(broll)?.takeIf { it.width > 0 && it.height > 0 }?.let { dimensions ->
+                                        val wr = output.width.toDouble() / dimensions.width
+                                        val hr = output.height.toDouble() / dimensions.height
+                                        edits += Commands.setClipTransform(broll.id, (maxOf(wr, hr) / minOf(wr, hr)).coerceIn(1.0, 8.0), 0.0, 0.0, 0.0)
+                                    }
                                     if (broll.duration > length + 0.001) edits += Commands.trimClip(broll.id, "end", length - broll.duration, ripple = false)
                                     if (options.brollTransition && length >= .5) {
                                         val f = minOf(.2 / length, .25)
@@ -649,6 +717,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                         }
                                     }
                                     output = api.apply(created, Commands.batch(edits))
+                                    if (options.brollTransition) applyBrollRibbon(api, created, at, length, output.fps, output.width.toDouble() / output.height)
                                 }
                             }
                             if (options.captions) {
@@ -656,10 +725,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                 if (timed.isNotEmpty()) output = api.captionsPlace(created, clip.id, timed, options.placement, "medium", options.style, captionLayout(options.captionLayout))
                             }
                             val decoration = mutableListOf<JSONObject>()
-                            if (options.title) decoration += Commands.addTextClip(0.0,
-                                Commands.textStyle((draft?.title ?: candidate.title).ifBlank { "Moment" }.take(100), 0.06, "#FFFFFF", fontWeight = 700.0)
-                                    .put("maxWidth", 0.85).put("strokeWidth", 0.003),
-                                duration = minOf(clip.duration, 3.0)).put("offsetY", -0.25)
+                            if (options.title) output = applyOpeningTitle(api, created, clip.duration, options.style, draft?.title ?: candidate.title)
                             if (options.watermark.isNotBlank()) decoration += Commands.addTextClip(0.0,
                                 Commands.textStyle(options.watermark.take(60), 0.035, "#FFFFFF").put("opacity", 0.75).put("maxWidth", 0.85),
                                 duration = clip.duration).put("offsetY", -0.42)
@@ -678,7 +744,6 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                 decoration += Commands.addTextClip(cue.at,
                                     Commands.textStyle(cue.emoji, .085, "#FFFFFF"), duration = cue.end - cue.at).put("offsetY", -.12)
                             }
-                            var renderNote = ""
                             val dimensions = output.mediaOf(clip)
                             val cover = if (dimensions != null && dimensions.width > 0 && dimensions.height > 0) {
                                 val w = output.width.toDouble() / dimensions.width
@@ -711,10 +776,10 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                             if (batchCancel) throw CancellationException("Batch paused")
                                         }
                                         }
-                                        planFancamTransformKeys(start, end, result.width, result.height, output.width, output.height, 1.0, result.path::at)
+                                        planFancamTransformKeys(start, end, result.width, result.height, output.width, output.height, 1.0, result.path::at, result.path.jumpTimes)
                                     }
                                 } catch (e: CancellationException) { throw e }
-                                catch (_: Exception) { renderNote = "Face tracking unavailable; used centered fill." }
+                                catch (_: Exception) { notes += "Face tracking unavailable; used centered fill." }
                             }
                             if (options.reframe != "fit" || options.zoom || options.hookZoom) {
                                 val keys = if (faceKeys.isNotEmpty()) faceKeys else {
@@ -753,7 +818,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             }
                             if (credits.length() > 0) File(created, "ai-clip-sources.json").writeText(credits.toString())
                             api.save(created)
-                            val saved = MomentOutput(range.id, range.sourceStart, range.duration, created, config = config, note = renderNote)
+                            val saved = MomentOutput(range.id, range.sourceStart, range.duration, created, config = config, note = notes.distinct().joinToString(" "))
                             existing = saved
                             state.update { it.copy(outputs = it.outputs + saved) }
                             checkpoint()
@@ -763,6 +828,11 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             target = existingPath
                             if (externalOwner?.startsWith("queue-") == true) app.clipQueue.markRendering(existingPath)
                             api.open(existingPath)
+                            val creditFile = File(existingPath, "ai-clip-sources.json")
+                            if (creditFile.isFile && creditFile.length() <= 65536) runCatching {
+                                val credits = JSONArray(creditFile.readText())
+                                for (i in 0 until credits.length()) credits.optJSONObject(i)?.optLong("id")?.takeIf { it > 0 }?.let(usedStockIds::add)
+                            }
                         }
                         val saved = checkNotNull(existing)
                         val projectPath = checkNotNull(target)
@@ -1289,7 +1359,8 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                 brollPicker.launch(androidx.activity.result.PickVisualMediaRequest(androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                             }, { stockPicker = true }, previewSource = source.path.let { if (File(it).isAbsolute) it else File(editor.path, it).absolutePath },
                                 previewTitle = selected.firstOrNull()?.let { state.drafts[it.id]?.title ?: it.title }.orEmpty(),
-                                previewCaption = selected.firstOrNull()?.text.orEmpty())
+                                previewCaption = selected.firstOrNull()?.text.orEmpty(),
+                                previewOffset = source.offset + (selected.firstOrNull()?.let { state.trims[it.id]?.start ?: it.start } ?: 0.0))
                             if (brollLoading) Text(stringResource(R.string.phoneAiClip_readingBRoll))
                             brollError?.let { Text(it, color = ConcatColors.warn) }
                             OutlinedButton(onClick = {
@@ -1341,7 +1412,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                             Text(stringResource(R.string.phoneAiClip_captionsForAddedMoments), style = ConcatType.heading)
                             Text(stringResource(R.string.phoneAiClip_reuseTheActualTranscriptTrimmed), color = ConcatColors.fgMuted)
                             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf("classic", "highlight", "karaoke", "pop", "flash", "box", "subtle").forEach { name ->
+                                listOf("classic", "highlight", "karaoke", "pop", "flash", "box", "subtle", "citrus", "electric", "editorial", "paper").forEach { name ->
                                     FilterChip(captionStyle == "concat.$name", { captionStyle = "concat.$name" },
                                         label = { Text(name.replaceFirstChar { it.uppercase() }) }, enabled = canReview)
                                 }

@@ -2,6 +2,22 @@
 package app.concat.editor.ui.projects
 
 import android.Manifest
+import android.app.ActivityManager
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
+import android.content.Context
+import android.widget.MediaController
+import android.widget.VideoView
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -13,6 +29,7 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -67,7 +84,8 @@ private val inputSaver = Saver<List<ClipJobInput>, String>(save = { inputs ->
 /** Project-independent queue; the original native editor is the review/edit surface. */
 @Composable
 internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> Unit,
-    incomingLink: String? = null, onLinkConsumed: () -> Unit = {}) {
+    incomingLink: String? = null, onLinkConsumed: () -> Unit = {},
+    incomingJobId: String? = null, onJobConsumed: () -> Unit = {}) {
     val context = LocalContext.current
     val app = context.applicationContext.concat
     val queue = app.clipQueue
@@ -76,6 +94,19 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
     val message by queue.message.collectAsStateWithLifecycle()
     val models by app.models.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    val defaults = remember(context) { context.getSharedPreferences("ai-clip-defaults", Context.MODE_PRIVATE) }
+    fun defaultOptions(): BatchOptions = runCatching {
+        val saved = defaults.getString("render", null) ?: return@runCatching defaultClipOptions()
+        readBatchOptions(Properties().apply { load(StringReader(saved)) }, "render")
+    }.getOrDefault(defaultClipOptions())
+    fun defaultLanguage(): String? = defaults.getString("language", context.resources.configuration.locales[0].language.takeIf { it == "id" } ?: "auto")
+        ?.takeUnless { it == "auto" }
+    val recommendedModel = remember(context) {
+        val am = context.getSystemService(ActivityManager::class.java)
+        val memory = ActivityManager.MemoryInfo().apply { am.getMemoryInfo(this) }
+        recommendedClipModel(memory.totalMem, am.isLowRamDevice)
+    }
     var setup by rememberSaveable { mutableStateOf(false) }
     var showLink by rememberSaveable { mutableStateOf(false) }
     var link by rememberSaveable { mutableStateOf("") }
@@ -85,17 +116,30 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
     var loadingAssets by remember { mutableStateOf(false) }
     var stock by remember { mutableStateOf(false) }
     var resultTab by rememberSaveable { mutableStateOf(false) }
-    var options by rememberSaveable(stateSaver = optionsSaver) { mutableStateOf(defaultClipOptions()) }
-    var automatic by rememberSaveable { mutableStateOf(false) }
-    var longVideoBase by rememberSaveable { mutableStateOf(false) }
-    var count by rememberSaveable { mutableIntStateOf(3) }
-    var target by rememberSaveable { mutableDoubleStateOf(30.0) }
+    var options by rememberSaveable(stateSaver = optionsSaver) { mutableStateOf(defaultOptions()) }
+    var automatic by rememberSaveable { mutableStateOf(defaults.getBoolean("automatic", false)) }
+    var longVideoBase by rememberSaveable { mutableStateOf(defaults.getBoolean("longVideoBase", true)) }
+    var count by rememberSaveable { mutableIntStateOf(defaults.getInt("count", 3).coerceIn(1, 6)) }
+    var target by rememberSaveable { mutableDoubleStateOf(defaults.getInt("target", 45).coerceIn(15, 90).toDouble()) }
     val defaultT = remember { app.aiSettings.plan(AiTask.TRANSCRIPT) }
     val defaultM = remember { app.aiSettings.plan(AiTask.MOMENT) }
     var transcript by rememberSaveable(stateSaver = planSaver) { mutableStateOf(defaultT) }
     var moment by rememberSaveable(stateSaver = planSaver) { mutableStateOf(defaultM) }
-    var language by rememberSaveable { mutableStateOf<String?>(context.resources.configuration.locales[0].language.takeIf { it == "id" }) }
-    var model by rememberSaveable { mutableStateOf<String?>(null) }
+    var language by rememberSaveable { mutableStateOf(defaultLanguage()) }
+    var model by rememberSaveable { mutableStateOf(defaults.getString("model", null)) }
+    fun saveDefaults() {
+        // Never store media file paths or provider secrets as global defaults.
+        val render = StringWriter().apply {
+            Properties().apply { options.copy(broll = "", brollPaths = emptyList(), stockBroll = false).write(this, "render") }.store(this@apply, null)
+        }.toString()
+        defaults.edit().putString("render", render).putString("language", language ?: "auto")
+            .putString("model", model).putInt("target", target.toInt()).putInt("count", count)
+            .putBoolean("automatic", automatic).putBoolean("longVideoBase", longVideoBase).apply()
+    }
+    var showGuide by rememberSaveable { mutableStateOf(false) }
+    var focusJob by rememberSaveable { mutableStateOf<String?>(null) }
+    var notificationJob by rememberSaveable { mutableStateOf<String?>(null) }
+    val queueListState = rememberLazyListState()
     val compatible = models.info.transcribers.filter { it.supportsAutoClipLanguage(language) }
     val requireLocal = !transcript.remote || transcript.fallbackLocal
     var archiveBusy by remember { mutableStateOf(false) }
@@ -155,7 +199,11 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
     }
     fun discardDraft() {
         queue.releaseUnusedInputs(inputs)
-        setup = false; inputs = emptyList(); options = defaultClipOptions()
+        setup = false; inputs = emptyList(); options = defaultOptions()
+        language = defaultLanguage(); model = defaults.getString("model", null)
+        target = defaults.getInt("target", 45).coerceIn(15,90).toDouble()
+        automatic = defaults.getBoolean("automatic", false); count = defaults.getInt("count",3).coerceIn(1,6)
+        longVideoBase = defaults.getBoolean("longVideoBase", true)
     }
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) runCatching { queue.galleryInputs(uris) }.onSuccess {
@@ -193,13 +241,58 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
         }
     }
     LaunchedEffect(Unit) { app.models.refresh() }
+    LaunchedEffect(transcript.remote, language) {
+        if (transcript.remote && language !in listOf(null, "id", "en")) language = null
+    }
     LaunchedEffect(models.info.transcribers, language) {
-        if (compatible.none { it.id == model }) model = chooseAutoClipModel(models.info.transcribers, model, language) ?: compatible.firstOrNull()?.id
+        // Keep compatible explicit selection; prefer installed compatible models,
+        // then RAM recommendation, then another model available for this language.
+        if (compatible.isNotEmpty() && compatible.none { it.id == model }) model =
+            chooseAutoClipModel(models.info.transcribers, model, language)
+                ?: recommendedModel.takeIf { id -> compatible.any { it.id == id } } ?: compatible.first().id
     }
     LaunchedEffect(incomingLink) {
         if (incomingLink != null) { link = incomingLink; permission = false; showLink = true; onLinkConsumed() }
     }
+    LaunchedEffect(incomingJobId, jobs.map { it.id }) {
+        if (incomingJobId != null) {
+            if (jobs.none { it.id == incomingJobId }) info = context.getString(R.string.aiClipQueue_job_not_found)
+            else if (setup) notificationJob = incomingJobId
+            else { resultTab = false; focusJob = incomingJobId }
+            onJobConsumed()
+        }
+    }
+    LaunchedEffect(focusJob, resultTab, setup, jobs.map { it.id }) {
+        if (!resultTab && !setup && focusJob != null) {
+            val index = jobs.indexOfFirst { it.id == focusJob }
+            if (index >= 0) queueListState.scrollToItem(index)
+        }
+    }
     BackHandler { if (setup) confirmDiscard = true else onBack() }
+    if (showGuide) AlertDialog(onDismissRequest = { showGuide = false }, title = { Text(stringResource(R.string.aiClipQueue_guide)) },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(stringResource(R.string.aiClipQueue_guide_sources))
+            Text(stringResource(R.string.aiClipQueue_guide_ai))
+            Text(stringResource(R.string.aiClipQueue_guide_review))
+            Text(stringResource(R.string.aiClipQueue_guide_background))
+            Text(stringResource(R.string.aiClipQueue_guide_results))
+        } }, confirmButton = { TextButton(onClick = { showGuide = false }) { Text(stringResource(R.string.phoneAiClip_ok)) } })
+    notificationJob?.let { id ->
+        jobs.firstOrNull { it.id == id }?.let { job ->
+            AlertDialog(onDismissRequest = { notificationJob = null },
+                title = { Text(job.input.name) },
+                text = { Column(Modifier.verticalScroll(rememberScrollState())) {
+                    QueueJobCard(job, queue, onOpen = { _, _ ->
+                        // Keep the unsaved setup in this screen. The queue remains available
+                        // once the draft has been submitted/discarded.
+                        notificationJob = null; focusJob = job.id
+                    }, onRemove = { notificationJob = null; confirmRemove = job },
+                        onClone = { notificationJob = null; confirmClone = job }, focused = true,
+                        showReviewActions = false)
+                } },
+                confirmButton = { TextButton(onClick = { notificationJob = null }) { Text(stringResource(R.string.phoneAiClip_ok)) } })
+        }
+    }
     if (confirmDiscard) AlertDialog(onDismissRequest = { confirmDiscard = false },
         title = { Text(stringResource(R.string.phoneAiClip_discardClipSetup)) }, text = { Text(stringResource(R.string.phoneAiClip_queuedJobsProjectsAndExports)) },
         confirmButton = { TextButton(onClick = { confirmDiscard = false; discardDraft() }) { Text(stringResource(R.string.phoneAiClip_discard)) } },
@@ -222,13 +315,25 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
     info?.let { value -> AlertDialog(onDismissRequest = { info = null }, text = { Text(value) },
         confirmButton = { TextButton(onClick = { info = null }) { Text(stringResource(R.string.phoneAiClip_ok)) } }) }
     if (confirmClearCache) AlertDialog(onDismissRequest = { confirmClearCache = false }, title = { Text(stringResource(R.string.phoneAiClip_clearReusableSpeechCache2)) },
-        text = { Text(stringResource(R.string.phoneAiClip_onlyCachedLocalTranscriptsAre)) },
-        confirmButton = { TextButton(onClick = { confirmClearCache = false; scope.launch(Dispatchers.IO) { app.transcriptCache.clear() } }) { Text(stringResource(R.string.phoneAiClip_clearCache)) } },
+        text = { Text(stringResource(R.string.aiClipQueue_clear_cache_explained)) },
+        confirmButton = { TextButton(onClick = {
+            confirmClearCache = false
+            scope.launch {
+                archiveBusy = true
+                try { queue.clearSpeechCache() }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { error = e.message ?: "Could not clear speech cache." }
+                finally { archiveBusy = false }
+            }
+        }) { Text(stringResource(R.string.phoneAiClip_clearCache)) } },
         dismissButton = { TextButton(onClick = { confirmClearCache = false }) { Text(stringResource(R.string.phoneAiClip_cancel)) } })
     if (showLink) AlertDialog(onDismissRequest = { showLink = false }, title = { Text(stringResource(R.string.phoneAiClip_addVideoLinks)) },
         text = { Column {
             Text(stringResource(R.string.phoneAiClip_oneAuthorizedHttpsVideoLink), color = ConcatColors.fgMuted)
             OutlinedTextField(link, { link = it.take(16000) }, label = { Text(stringResource(R.string.phoneAiClip_videoUrls)) }, modifier = Modifier.fillMaxWidth())
+            TextButton(onClick = { clipboard.getText()?.text?.let { link = it.take(16000); permission = false } }) {
+                Text(stringResource(R.string.aiClipQueue_paste_link))
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(permission, { permission = it }); Text(stringResource(R.string.phoneAiClip_iHavePermissionToDownload))
             }
@@ -242,19 +347,8 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
         confirmButton = { TextButton(onClick = { queue.remove(job.id); confirmRemove = null }) { Text(stringResource(R.string.phoneAiClip_remove)) } },
         dismissButton = { TextButton(onClick = { confirmRemove = null }) { Text(stringResource(R.string.phoneAiClip_cancel)) } }) }
     confirmClone?.let { job -> AlertDialog(onDismissRequest = { confirmClone = null }, title = { Text(stringResource(R.string.phoneAiClip_retryWithCurrentProviderSettings)) },
-        text = { Text(stringResource(R.string.phoneAiClip_startFromThePreviousRender)) },
-        confirmButton = { TextButton(onClick = {
-            confirmClone = null
-            inputs = listOf(job.input)
-            options = job.config.render
-            language = job.config.language.takeUnless { it == "auto" }
-            model = job.config.localModel.ifBlank { null }
-            target = job.config.target; count = job.config.count; automatic = job.config.automatic
-            longVideoBase = job.config.longVideoBase
-            transcript = defaultT; moment = defaultM
-            if (transcript.remote && language !in listOf(null, "id", "en")) language = null
-            setup = true; resultTab = false
-        }) { Text(stringResource(R.string.phoneAiClip_configureNewJob)) } },
+        text = { Text(stringResource(R.string.aiClipQueue_retry_reuse)) },
+        confirmButton = { TextButton(onClick = { confirmClone = null; queue.retryWithSettings(job.id) }) { Text(stringResource(R.string.phoneAiClip_resumeRetry)) } },
         dismissButton = { TextButton(onClick = { confirmClone = null }) { Text(stringResource(R.string.phoneAiClip_cancel)) } }) }
     (error ?: message ?: models.error)?.let { value -> AlertDialog(onDismissRequest = {
         error = null; queue.dismissMessage(); app.models.dismissError()
@@ -271,12 +365,19 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
                 item {
                     Text("Sources · " + inputs.size, style = ConcatType.heading)
                     inputs.forEach { Text(it.name, color = ConcatColors.fgMuted) }
+                    Text(stringResource(R.string.aiClipQueue_source_first_hour), color = ConcatColors.fgMuted)
                     PlanPicker(stringResource(R.string.phoneAiClip_speechProvider), defaultT, transcript, true) { transcript = it; if (it.remote && language !in listOf(null, "id", "en")) language = null }
                     PlanPicker(stringResource(R.string.phoneAiClip_rankingProvider), defaultM, moment, true) { moment = it }
                     SpeechLanguagePicker(if (transcript.remote) CAPTION_LANGUAGES.take(3) else CAPTION_LANGUAGES, language) { language = it }
                     if (requireLocal) {
                         Text(stringResource(R.string.phoneAiClip_whisperSpeechModel), style = ConcatType.heading)
                         ClipOptionChoices(stringResource(R.string.phoneAiClip_chooseModel), compatible.map { it.id to (it.label + if (it.downloaded) " · Ready" else " · Download") }, model.orEmpty()) { model = it }
+                        val recommended = compatible.firstOrNull { it.id == recommendedModel }
+                        recommended?.let { suggestion ->
+                            TextButton(onClick = { model = suggestion.id }) {
+                                Text(stringResource(R.string.aiClipQueue_recommended_model, suggestion.label))
+                            }
+                        }
                         ModelPicker(compatible, model, models.downloads, { model = it.id }, app.models::download)
                         Text(stringResource(R.string.phoneAiClip_missingModelsAreDownloadedWith), color = ConcatColors.fgMuted)
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -292,16 +393,21 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
                     ClipRenderOptions(options, !loadingAssets, { options = it }, {
                         broll.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
                     }, { stock = true }, previewSource = inputs.firstOrNull { it.kind == ClipInputKind.GALLERY }?.value)
+                    TextButton(onClick = { saveDefaults(); info = context.getString(R.string.aiClipQueue_defaults_saved) }) {
+                        Text(stringResource(R.string.aiClipQueue_save_defaults))
+                    }
                     if (loadingAssets) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
             }
             Button(modifier = Modifier.fillMaxWidth(), enabled = !loadingAssets && inputs.isNotEmpty() &&
                 (!requireLocal || compatible.any { it.id == model }) &&
-                (!transcript.remote || transcript.routes.any { it.enabled }) && (!moment.remote || moment.routes.any { it.enabled }),
+                (!transcript.remote || (transcript.routes.any { it.enabled } && language in listOf(null, "id", "en"))) && (!moment.remote || moment.routes.any { it.enabled }),
                 onClick = {
                     val config = ClipJobConfig(model.orEmpty(), language ?: "auto", target, count, automatic,
                         transcript.json().toString(), moment.json().toString(), options.copy(export = true), longVideoBase)
-                    if (queue.submit(inputs, config, startImmediately = false)) { setup = false; inputs = emptyList(); startQueue() }
+                    if (queue.submit(inputs, config, startImmediately = false)) {
+                        saveDefaults(); setup = false; inputs = emptyList(); options = defaultOptions(); startQueue()
+                    }
                 }) { Text("Add " + inputs.size + " to queue") }
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -315,6 +421,7 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
                 TextButton(onClick = { if (running) queue.pauseAll() else startQueue() }) { Text(if (running) stringResource(R.string.phoneAiClip_pauseAll) else stringResource(R.string.phoneAiClip_start)) }
             }
             Row(Modifier.horizontalScroll(rememberScrollState())) {
+                TextButton(onClick = { showGuide = true }) { Text(stringResource(R.string.aiClipQueue_guide)) }
                 TextButton(onClick = { confirmClearCache = true }, enabled = !running && !archiveBusy) { Text(stringResource(R.string.phoneAiClip_clearReusableSpeechCache)) }
                 TextButton(onClick = { confirmClean = true }, enabled = !running && !archiveBusy) { Text(stringResource(R.string.phoneAiClip_cleanUnusedStaging)) }
                 TextButton(onClick = { restore.launch(arrayOf("application/zip", "application/octet-stream")) }, enabled = !running && !archiveBusy) { Text(stringResource(R.string.phoneAiClip_restoreProject)) }
@@ -322,11 +429,12 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
             if (archiveBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
             if (resultTab) {
                 ClipResultsLibrary(jobs, onOpen, Modifier.weight(1f), if (!running && !archiveBusy) ::backupProject else null)
-            } else LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            } else LazyColumn(Modifier.weight(1f), state = queueListState, verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (jobs.isEmpty()) item { Text(stringResource(R.string.phoneAiClip_addVideosOrAuthorizedLinks), color = ConcatColors.fgMuted) }
                 items(jobs, key = { it.id }) { job ->
                     QueueJobCard(job, queue, onOpen, { confirmRemove = job }, { confirmClone = job },
-                        if (!running && !archiveBusy && job.project.isNotBlank() && !queue.isLocked(job.project)) { { backupProject(job.project) } } else null)
+                        if (!running && !archiveBusy && job.project.isNotBlank() && !queue.isLocked(job.project)) { { backupProject(job.project) } } else null,
+                        focused = job.id == focusJob)
                 }
             }
         }
@@ -335,14 +443,22 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
 
 @Composable
 private fun QueueJobCard(job: ClipQueueJob, queue: AiClipQueueManager, onOpen: (String, String?) -> Unit,
-    onRemove: () -> Unit, onClone: () -> Unit, onBackup: (() -> Unit)? = null) {
+    onRemove: () -> Unit, onClone: () -> Unit, onBackup: (() -> Unit)? = null,
+    focused: Boolean = false, showReviewActions: Boolean = true, readOnly: Boolean = false) {
     val clipboard = LocalClipboardManager.current
-    var showDetails by rememberSaveable { mutableStateOf(false) }
+    var showDetails by rememberSaveable(job.id) { mutableStateOf(focused) }
+    LaunchedEffect(focused) { if (focused) showDetails = true }
+    var review by remember(job.project) { mutableStateOf<AutoClipState?>(null) }
+    LaunchedEffect(job.status, showDetails) {
+        if (showDetails && job.status !in activeClipStatuses) review = queue.review(job)
+    }
     val sourceName = if (job.input.kind == ClipInputKind.GALLERY) "Gallery" else "Link"
     Column(Modifier.fillMaxWidth().background(ConcatColors.raised, RoundedCornerShape(12.dp)).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(job.input.name, style = ConcatType.heading, color = ConcatColors.fg)
-        Text(job.stage, color = if (job.status == ClipJobStatus.FAILED) ConcatColors.warn else ConcatColors.accent)
+        Text(if (job.status == ClipJobStatus.STOPPING) stringResource(R.string.aiClipQueue_stopping) else job.stage,
+            color = if (job.status == ClipJobStatus.FAILED) ConcatColors.warn else ConcatColors.accent)
+        if (job.notice.isNotBlank()) Text(job.notice, color = ConcatColors.warn)
         Text(job.config.language.uppercase() + " · " + job.config.target.toInt() + "s · Top " + job.config.count +
             " · " + job.config.render.resolution + "p · " + (if (job.config.automatic) "Auto" else "Review"),
             color = ConcatColors.fgMuted)
@@ -357,13 +473,27 @@ private fun QueueJobCard(job: ClipQueueJob, queue: AiClipQueueManager, onOpen: (
             Text("Ranking: ${label(ranking)}", color = ConcatColors.fg)
             Text("Canvas: ${job.config.render.aspect} · FPS: ${job.config.render.fps.takeIf { it > 0 } ?: "Original"} · ${job.config.render.quality}", color = ConcatColors.fgMuted)
             Text("Progress: ${(job.progress * 100).toInt()}%", color = ConcatColors.fgMuted)
+            val labels = listOf(
+                stringResource(R.string.aiClipQueue_step_source), stringResource(R.string.aiClipQueue_step_model),
+                stringResource(R.string.aiClipQueue_step_transcript), stringResource(R.string.aiClipQueue_step_moments),
+                stringResource(R.string.aiClipQueue_step_export))
+            ClipJobStep.entries.forEachIndexed { index, step ->
+                val complete = step.ordinal < job.step.ordinal || job.status == ClipJobStatus.COMPLETE ||
+                    (job.status == ClipJobStatus.REVIEW && step.ordinal <= job.step.ordinal)
+                Text((if (complete) "✓ " else if (step == job.step && job.status in activeClipStatuses) "● " else "○ ") + labels[index],
+                    color = if (complete || step == job.step) ConcatColors.fg else ConcatColors.fgMuted)
+            }
+            review?.let { result ->
+                if (result.lines.isNotEmpty()) Text(stringResource(R.string.aiClipQueue_actual_speech, result.transcriptProvider), color = ConcatColors.fgMuted)
+                if (result.candidates.isNotEmpty()) Text(stringResource(R.string.aiClipQueue_actual_ranking, result.momentProvider), color = ConcatColors.fgMuted)
+            }
         }
-        if (job.status == ClipJobStatus.RUNNING) LinearProgressIndicator(progress = { job.progress }, modifier = Modifier.fillMaxWidth())
+        if (job.status in activeClipStatuses) LinearProgressIndicator(progress = { job.progress }, modifier = Modifier.fillMaxWidth())
         if (job.error.isNotBlank()) {
             Text(job.error, color = ConcatColors.warn)
             TextButton(onClick = { clipboard.setText(AnnotatedString(job.error)) }) { Text(stringResource(R.string.phoneAiClip_copyError)) }
         }
-        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (!readOnly) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             when (job.status) {
                 ClipJobStatus.WAITING -> {
                     TextButton(onClick = { queue.move(job.id, -1) }) { Text(stringResource(R.string.phoneAiClip_moveUp)) }
@@ -375,17 +505,18 @@ private fun QueueJobCard(job: ClipQueueJob, queue: AiClipQueueManager, onOpen: (
                     TextButton(onClick = { queue.pause(job.id) }) { Text(stringResource(R.string.phoneAiClip_pause)) }
                     TextButton(onClick = { queue.cancel(job.id) }) { Text(stringResource(R.string.phoneAiClip_cancel)) }
                 }
+                ClipJobStatus.STOPPING -> Text(stringResource(R.string.aiClipQueue_stopping), color = ConcatColors.fgMuted)
                 ClipJobStatus.PAUSED, ClipJobStatus.CANCELLED, ClipJobStatus.FAILED -> {
                     TextButton(onClick = { queue.retry(job.id) }) { Text(stringResource(R.string.phoneAiClip_resumeRetry)) }
-                    TextButton(onClick = onClone) { Text(stringResource(R.string.phoneAiClip_retryWithSettings)) }
+                    if (job.phase == ClipJobPhase.ANALYSIS) TextButton(onClick = onClone) { Text(stringResource(R.string.phoneAiClip_retryWithSettings)) }
                 }
                 ClipJobStatus.REVIEW, ClipJobStatus.COMPLETE -> {
-                    TextButton(onClick = { onOpen(job.project, "autoclip") }) { Text(stringResource(R.string.phoneAiClip_reviewEdit)) }
+                    if (showReviewActions) TextButton(onClick = { onOpen(job.project, "autoclip") }) { Text(stringResource(R.string.phoneAiClip_reviewEdit)) }
                     TextButton(onClick = { queue.exportSelected(job.id) }) { Text(stringResource(R.string.phoneAiClip_exportSelected)) }
                 }
             }
             if (onBackup != null) TextButton(onClick = onBackup) { Text(stringResource(R.string.phoneAiClip_backupProject)) }
-            if (job.status != ClipJobStatus.RUNNING) TextButton(onClick = onRemove) { Text(stringResource(R.string.phoneAiClip_remove)) }
+            if (job.status !in activeClipStatuses) TextButton(onClick = onRemove) { Text(stringResource(R.string.phoneAiClip_remove)) }
         }
     }
 }
@@ -395,11 +526,12 @@ private fun ClipResultsLibrary(jobs: List<ClipQueueJob>, onOpen: (String, String
     val context = LocalContext.current
     val app = context.applicationContext.concat
     var outputs by remember { mutableStateOf(emptyList<MomentOutput>()) }
+    var playing by rememberSaveable { mutableStateOf<String?>(null) }
     var deleteExport by remember { mutableStateOf<MomentOutput?>(null) }
     var removed by remember { mutableStateOf(emptySet<String>()) }
     var error by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(jobs.map { it.id to it.status }) {
-        val paths = (jobs.filter { it.status != ClipJobStatus.RUNNING }.map { it.project } + runCatching { app.api.listProjects().map { it.path } }.getOrDefault(emptyList()))
+        val paths = (jobs.filter { it.status !in activeClipStatuses }.map { it.project } + runCatching { app.api.listProjects().map { it.path } }.getOrDefault(emptyList()))
             .filter { it.isNotBlank() }.distinct().filterNot { app.clipQueue.isLocked(it) }
         outputs = withContext(Dispatchers.IO) {
             val history = ClipOutputHistory(File(app.filesDir, "ai-clip-results"))
@@ -413,6 +545,11 @@ private fun ClipResultsLibrary(jobs: List<ClipQueueJob>, onOpen: (String, String
                     if (present) output else output.copy(published = "")
                 }
         }
+    }
+    val available = outputs.filter { it.published.isNotBlank() && it.published !in removed }
+    playing?.let { uri ->
+        val selected = available.firstOrNull { it.published == uri }
+        if (selected != null) ClipResultPlayer(selected, available, { playing = it.published }, { playing = null })
     }
     deleteExport?.let { output -> AlertDialog(onDismissRequest = { deleteExport = null },
         title = { Text(stringResource(R.string.phoneAiClip_deletePublishedVideo)) }, text = { Text(stringResource(R.string.phoneAiClip_onlyTheExportedMp4Is)) },
@@ -430,16 +567,30 @@ private fun ClipResultsLibrary(jobs: List<ClipQueueJob>, onOpen: (String, String
         if (outputs.isEmpty()) item { Text(stringResource(R.string.phoneAiClip_noSeparateClipsYet), color = ConcatColors.fgMuted) }
         items(outputs, key = { it.project }) { output ->
             Column(Modifier.fillMaxWidth().background(ConcatColors.raised, RoundedCornerShape(12.dp)).padding(12.dp)) {
-                Text(File(output.project).name, style = ConcatType.heading)
-                Text("%.1f seconds".format(output.duration), color = ConcatColors.fgMuted)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val published = output.published.takeIf { it.isNotBlank() && it !in removed }
+                    val metadata by produceState(ResultVideoMetadata(), published) {
+                        value = if (published == null) ResultVideoMetadata() else withContext(Dispatchers.IO) {
+                            resultVideoMetadata(context, Uri.parse(published))
+                        }
+                    }
+                    metadata.thumbnail?.let { bitmap ->
+                        Image(bitmap.asImageBitmap(), contentDescription = null, modifier = Modifier.size(width = 76.dp, height = 96.dp),
+                            contentScale = ContentScale.Crop)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(File(output.project).name, style = ConcatType.heading, color = ConcatColors.fg)
+                        Text("%.1f seconds".format(output.duration) + (metadata.bytes?.let { " · %.1f MB".format(it / 1e6) } ?: ""),
+                            color = ConcatColors.fgMuted)
+                    }
+                }
                 if (output.note.isNotBlank()) Text(output.note, color = ConcatColors.warn)
                 Row(Modifier.horizontalScroll(rememberScrollState())) {
                     TextButton(enabled = File(output.project).isDirectory, onClick = { onOpen(output.project, null) }) { Text(stringResource(R.string.phoneAiClip_openProject)) }
                     if (onBackup != null && File(output.project).isDirectory) TextButton(onClick = { onBackup(output.project) }) { Text(stringResource(R.string.phoneAiClip_backupProject)) }
                     if (output.published.isNotBlank() && output.published !in removed) {
                         val uri = Uri.parse(output.published)
-                        TextButton(onClick = { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, "video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
-                            .onFailure { error = "Published file unavailable." } }) { Text(stringResource(R.string.phoneAiClip_play)) }
+                        TextButton(onClick = { playing = output.published }) { Text(stringResource(R.string.phoneAiClip_play)) }
                         TextButton(onClick = { runCatching { context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("video/mp4")
                             .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Share clip")) }
                             .onFailure { error = "Could not share file." } }) { Text(stringResource(R.string.phoneAiClip_share)) }
@@ -449,4 +600,105 @@ private fun ClipResultsLibrary(jobs: List<ClipQueueJob>, onOpen: (String, String
             }
         }
     }
+}
+
+private data class ResultVideoMetadata(val thumbnail: Bitmap? = null, val bytes: Long? = null)
+
+private fun resultVideoMetadata(context: Context, uri: Uri): ResultVideoMetadata {
+    val bytes = runCatching {
+        context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize.takeIf { size -> size >= 0 } }
+            ?: context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.SIZE), null, null, null)?.use {
+                if (it.moveToFirst() && !it.isNull(0)) it.getLong(0).takeIf { size -> size >= 0 } else null
+            }
+    }.getOrNull()
+    val thumbnail = runCatching {
+        val mmr = MediaMetadataRetriever()
+        try {
+            mmr.setDataSource(context, uri)
+            if (Build.VERSION.SDK_INT >= 27)
+                mmr.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 160, 240)
+            else mmr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)?.let { original ->
+                val scaled = Bitmap.createScaledBitmap(original, 160, 240, true)
+                if (scaled !== original) original.recycle()
+                scaled
+            }
+        } finally { mmr.release() }
+    }.getOrNull()
+    return ResultVideoMetadata(thumbnail, bytes)
+}
+
+/** Published MP4 playback is separate from the editable project. Never closes/reopens it. */
+@Composable
+private fun ClipResultPlayer(output: MomentOutput, available: List<MomentOutput>, select: (MomentOutput) -> Unit, close: () -> Unit) {
+    var player by remember { mutableStateOf<VideoView?>(null) }
+    var problem by remember(output.published) { mutableStateOf(false) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) runCatching { player?.pause() }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp).background(ConcatColors.page, RoundedCornerShape(14.dp)).padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(File(output.project).name, modifier = Modifier.weight(1f), color = ConcatColors.fg, style = ConcatType.heading)
+                TextButton(onClick = close) { Text(stringResource(R.string.phoneAiClip_cancel)) }
+            }
+            key(output.published) {
+                AndroidView(
+                    factory = { context -> VideoView(context).apply {
+                        player = this
+                        val anchor = this
+                        setMediaController(MediaController(context).apply { setAnchorView(anchor) })
+                        setOnPreparedListener { media ->
+                            media.isLooping = true
+                            if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) start()
+                        }
+                        setOnErrorListener { _, _, _ -> problem = true; true }
+                        setVideoURI(Uri.parse(output.published))
+                    } },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 400.dp).aspectRatio(9f / 16f),
+                    onReset = null,
+                    onRelease = { view -> runCatching { view.stopPlayback() }; if (player === view) player = null },
+                    update = {}
+                )
+            }
+            if (problem) Text(stringResource(R.string.aiClipQueue_playback_failed), color = ConcatColors.warn)
+            Text(stringResource(R.string.aiClipQueue_loop_playback), color = ConcatColors.fgMuted)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                available.forEachIndexed { index, item ->
+                    FilterChip(item.published == output.published, { select(item) }, label = {
+                        Text(stringResource(R.string.aiClipQueue_clip_number, index + 1))
+                    })
+                }
+            }
+        }
+    }
+}
+
+
+/** Deep-link over an open editor without closing or changing its current project.
+ * Actions that need exclusive project access are available after a safe close. */
+@Composable
+internal fun AiClipJobNotificationDialog(jobId: String, onQueueAfterClose: () -> Unit, onDismiss: () -> Unit) {
+    val queue = LocalContext.current.applicationContext.concat.clipQueue
+    val jobs by queue.jobs.collectAsStateWithLifecycle()
+    val job = jobs.firstOrNull { it.id == jobId }
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(if (job == null) stringResource(R.string.phoneAiClip_aiClip) else job.input.name) },
+        text = {
+            if (job == null) Text(stringResource(R.string.aiClipQueue_job_not_found))
+            else Column(Modifier.verticalScroll(rememberScrollState())) {
+                QueueJobCard(job, queue, onOpen = { _, _ -> }, onRemove = {}, onClone = {},
+                    focused = true, showReviewActions = false, readOnly = true)
+                Text(stringResource(R.string.aiClipQueue_pending_navigation), color = ConcatColors.fgMuted)
+            }
+        },
+        confirmButton = { TextButton(onClick = onQueueAfterClose, enabled = job != null) {
+            Text(stringResource(R.string.aiClipQueue_open_after_close))
+        } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.phoneAiClip_cancel)) } })
 }

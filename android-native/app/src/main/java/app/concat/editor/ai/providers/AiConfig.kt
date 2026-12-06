@@ -20,7 +20,8 @@ data class AiRoute(
     val protocol: AiProtocol,
     val baseUrl: String,
     val model: String,
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    val localHttpOptIn: Boolean = false
 ) {
     fun validate(task: AiTask): AiRoute {
         require(label.isNotBlank() && label.length <= 80) { "Nama AI wajib diisi (maks. 80 karakter)." }
@@ -32,8 +33,11 @@ data class AiRoute(
         val uri = runCatching { URI(base) }.getOrElse { throw IllegalArgumentException("URL endpoint tidak valid.") }
         require(uri.host != null && uri.userInfo == null && uri.rawQuery == null && uri.rawFragment == null &&
             uri.scheme in listOf("https", "http")) { "Gunakan base URL HTTP(S) tanpa userinfo, query, atau fragmen." }
-        require(uri.scheme == "https" || privateHost(uri.host)) {
+        require(uri.scheme == "https" || isPrivateAiHost(uri.host)) {
             "HTTP hanya untuk localhost/IP LAN atau Tailscale. Gunakan HTTPS untuk server publik."
+        }
+        require(uri.scheme == "https" || localHttpOptIn) {
+            "Setujui risiko HTTP tanpa enkripsi untuk endpoint lokal."
         }
         val modelId = model.trim().removePrefix("models/")
         require(modelId != GEMINI_TRANSCRIBE_MODEL || protocol == AiProtocol.GEMINI) { "Model Gemini Transcribe membutuhkan protokol Google AI Studio / Gemini, bukan OpenAI-compatible." }
@@ -57,19 +61,24 @@ data class AiRoute(
     fun endpoint(path: String): String = baseUrl.trimEnd('/') + "/" + path.trimStart('/')
     fun json() = JSONObject().put("id", id).put("label", label).put("protocol", protocol.name)
         .put("baseUrl", baseUrl).put("model", model).put("enabled", enabled)
+        .apply { if (localHttpOptIn) put("localHttpOptIn", true) }
     companion object {
         const val GEMINI_TRANSCRIBE_MODEL = "gemini-3.5-transcribe"
         fun fromJson(o: JSONObject) = AiRoute(o.getString("id"), o.getString("label"), AiProtocol.valueOf(o.getString("protocol")),
-            o.getString("baseUrl"), o.getString("model"), o.optBoolean("enabled", true))
-        private fun privateHost(host: String): Boolean {
-            val h = host.lowercase().removePrefix("[").removeSuffix("]")
-            if (h == "localhost" || h == "::1") return true
-            val p = h.split('.').map { it.toIntOrNull() ?: return false }
-            if (p.size != 4 || p.any { it !in 0..255 }) return false
-            return p[0] == 127 || p[0] == 10 || p[0] == 192 && p[1] == 168 ||
-                p[0] == 172 && p[1] in 16..31 || p[0] == 100 && p[1] in 64..127
-        }
+            o.getString("baseUrl"), o.getString("model"), o.optBoolean("enabled", true), o.optBoolean("localHttpOptIn", false))
     }
+}
+
+/** No public cleartext, DNS names, noncanonical addresses or credentials in URLs. */
+internal fun isPrivateAiHost(host: String): Boolean {
+    val h = host.lowercase().removePrefix("[").removeSuffix("]")
+    if (h == "localhost" || h == "::1") return true
+    val parts = h.split('.')
+    if (parts.size != 4 || parts.any { !it.matches(Regex("0|[1-9][0-9]{0,2}")) }) return false
+    val p = parts.map { it.toInt() }
+    if (p.any { it !in 0..255 }) return false
+    return p[0] == 127 || p[0] == 10 || p[0] == 192 && p[1] == 168 ||
+        p[0] == 172 && p[1] in 16..31 || p[0] == 100 && p[1] in 64..127
 }
 data class AiPlan(val remote: Boolean = false, val fallbackLocal: Boolean = false, val routes: List<AiRoute> = emptyList(), val customPrompt: String = "") {
     fun json() = JSONObject().put("remote", remote).put("fallbackLocal", fallbackLocal).put("routes", JSONArray().apply { routes.forEach { put(it.json()) } }).put("customPrompt", customPrompt)

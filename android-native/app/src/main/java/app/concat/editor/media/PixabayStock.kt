@@ -8,13 +8,57 @@ import java.net.URI
 import java.net.URLEncoder
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal data class StockVideo(val id: Long, val author: String, val tags: String, val page: String,
     val download: String, val duration: Int)
 
-/** Explicit, human-initiated searches; cache query responses for 24h as required by Pixabay. */
+/** User-selected or explicitly enabled bounded searches; cache query responses for 24h. */
 internal object PixabayStock {
+    private val downloadLock = Mutex()
+    /** Prefer an unused result with a matching tag, adequate duration and stable ID. */
+    fun choose(results: List<StockVideo>, query: String, minimum: Double, used: Set<Long>): StockVideo? {
+        val tokens = query.lowercase().split(Regex("[^a-z0-9]+")).filter { it.isNotBlank() }.toSet()
+        return results.filter { it.id !in used && it.duration >= minimum }.map { result ->
+            val tags = result.tags.lowercase().split(Regex("[^a-z0-9]+")).toSet()
+            result to tokens.intersect(tags).size
+        }.filter { it.second > 0 }.maxByOrNull { it.second }?.first
+    }
+
+    /** Cache lookup for a user-owned media asset. Never delete imported files because
+     * a native project can still reference them; cache entries expire independently. */
+    suspend fun downloadAsset(stock: StockVideo, mediaDir: File, cache: File): File = downloadLock.withLock {
+        withContext(Dispatchers.IO) {
+            cache.mkdirs()
+            val pointer = File(cache, "asset-${stock.id}.json")
+            val cached = runCatching {
+                if (System.currentTimeMillis() - pointer.lastModified() !in 0..86_400_000L || pointer.length() > 4096) null
+                else {
+                    val name = JSONObject(pointer.readText()).getString("name")
+                    File(mediaDir, name).takeIf { it.canonicalFile.parentFile == mediaDir.canonicalFile &&
+                        it.isFile && it.length() > 0 && File(it.parentFile, it.name + ".source.json").isFile }
+                }
+            }.getOrNull()
+            if (cached != null) return@withContext cached
+            val file = DirectMediaDownload.download(stock.download, mediaDir) { _, _ -> }
+            currentCoroutineContext().ensureActive()
+            File(file.parentFile, file.name + ".source.json").writeText(JSONObject()
+                .put("source", "Pixabay").put("id", stock.id).put("author", stock.author)
+                .put("page", stock.page).put("tags", stock.tags)
+                .put("license", "https://pixabay.com/service/license-summary/").toString())
+            val temp = File.createTempFile("asset-", ".tmp", cache)
+            try {
+                temp.writeText(JSONObject().put("name", file.name).toString())
+                java.nio.file.Files.move(temp.toPath(), pointer.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+            } finally { temp.delete() }
+            file
+        }
+    }
     fun parse(text: String): List<StockVideo> {
         val hits = JSONObject(text).optJSONArray("hits") ?: return emptyList()
         return (0 until minOf(hits.length(), 20)).mapNotNull { i ->
@@ -43,6 +87,8 @@ internal object PixabayStock {
         val digest = MessageDigest.getInstance("SHA-256").digest((key + "\u0000" + query.trim().lowercase()).toByteArray())
             .joinToString("") { "%02x".format(it.toInt() and 255) }
         cache.mkdirs()
+        val expiry = System.currentTimeMillis() - 86_400_000L
+        cache.listFiles().orEmpty().filter { it.isFile && it.extension == "json" && it.lastModified() < expiry }.forEach { it.delete() }
         val file = File(cache, "$digest.json")
         val now = System.currentTimeMillis()
         if (file.isFile && now - file.lastModified() in 0..86_400_000L && file.length() <= 2_000_000) {

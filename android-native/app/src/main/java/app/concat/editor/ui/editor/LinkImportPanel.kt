@@ -6,6 +6,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.unit.dp
 import app.concat.editor.concat
 import app.concat.editor.media.DirectMediaDownload
@@ -21,6 +22,7 @@ import kotlinx.coroutines.launch
 internal fun LinkImportPanel(editor: EditorViewModel, initialUrl: String, close: () -> Unit) {
     val app = LocalContext.current.applicationContext.concat
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
     var url by remember(initialUrl) { mutableStateOf(initialUrl) }
     var running by remember { mutableStateOf(false) }
     var job by remember { mutableStateOf<Job?>(null) }
@@ -28,15 +30,19 @@ internal fun LinkImportPanel(editor: EditorViewModel, initialUrl: String, close:
     var progressText by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var permissionConfirmed by remember(url) { mutableStateOf(false) }
-    val youtube = YoutubeMediaLink.isYoutube(url)
+    val provider = YoutubeMediaLink.providerName(url)
+    val hostedVideo = provider != null
     ToolPanel("Import link", onClose = { job?.cancel(); close() }) {
-        Text("Import a direct HTTPS video, audio or image file, or a single YouTube video you have permission to download. Max 1 GB. No playlists or restricted videos.", color = ConcatColors.fgMuted)
+        Text("Import a direct HTTPS video, audio or image file, or a single YouTube, Vimeo or Dailymotion video you have permission to download. Max 1 GB. No playlists or restricted videos.", color = ConcatColors.fgMuted)
         OutlinedTextField(url, { url = it.take(8192); error = null }, label = { Text("Media URL") },
             modifier = Modifier.fillMaxWidth(), enabled = !running, maxLines = 3)
-        if (youtube) {
+        TextButton(enabled = !running, onClick = {
+            clipboard.getText()?.text?.trim()?.take(8192)?.let { url = it; error = null }
+        }) { Text("Paste link") }
+        if (hostedVideo) {
             Row {
                 Checkbox(checked = permissionConfirmed, onCheckedChange = { permissionConfirmed = it }, enabled = !running)
-                Text("I have permission from YouTube and the rights holder to download this video.", color = ConcatColors.fgMuted, modifier = Modifier.weight(1f).padding(top = 12.dp))
+                Text("I have permission from $provider and the rights holder to download this video.", color = ConcatColors.fgMuted, modifier = Modifier.weight(1f).padding(top = 12.dp))
             }
             Text("Available MP4 quality depends on the source. No sign-in or restricted content.", color = ConcatColors.fgMuted)
         }
@@ -47,11 +53,11 @@ internal fun LinkImportPanel(editor: EditorViewModel, initialUrl: String, close:
             TextButton(onClick = { job?.cancel() }) { Text("Cancel download") }
         }
         error?.let { Text(it, color = ConcatColors.warn) }
-        Button(enabled = url.isNotBlank() && !running && (!youtube || permissionConfirmed), modifier = Modifier.fillMaxWidth(), onClick = {
+        Button(enabled = url.isNotBlank() && !running && (!hostedVideo || permissionConfirmed), modifier = Modifier.fillMaxWidth(), onClick = {
             running = true; error = null; fraction = 0f; progressText = "Connecting"
             job = scope.launch {
                 try {
-                    val file = if (youtube) YoutubeMediaDownload.download(app, url, app.mediaDir) { progress ->
+                    val file = if (hostedVideo) YoutubeMediaDownload.download(app, url, app.mediaDir) { progress ->
                         fraction = progress
                         progressText = "Downloading video: ${(progress * 100).toInt()}%"
                     } else DirectMediaDownload.download(url, app.mediaDir) { copied, total ->

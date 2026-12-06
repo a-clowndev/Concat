@@ -92,7 +92,8 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.15.0@aar")
     implementation("com.google.mlkit:face-detection:16.1.7")
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
-    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+    // Separate HTTPS tracks are merged with Android MediaMuxer. Do not ship the
+    // wrapper FFmpeg archive: it includes several incompatible 4-KiB WebP ELFs.
 }
 
 // The app's words: the same locale files the desktop reads

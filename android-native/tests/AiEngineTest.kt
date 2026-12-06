@@ -14,9 +14,13 @@ fun main(): Unit = runBlocking {
     var tests = 0
     fun pass(name: String) { tests++; println("PASS $name") }
     fun rejected(f: () -> Unit) { check(runCatching(f).isFailure) }
-    val r = AiRoute(label="first", protocol=AiProtocol.OPENAI, baseUrl="http://100.80.1.2:11434/v1/", model="whisper-1").validate(AiTask.TRANSCRIPT)
+    val r = AiRoute(label="first", protocol=AiProtocol.OPENAI, baseUrl="http://100.80.1.2:11434/v1/", model="whisper-1", localHttpOptIn=true).validate(AiTask.TRANSCRIPT)
     check(r.endpoint("audio/transcriptions") == "http://100.80.1.2:11434/v1/audio/transcriptions")
     rejected { r.copy(baseUrl="http://evil.example/v1").validate(AiTask.TRANSCRIPT) }
+    rejected { r.copy(localHttpOptIn=false).validate(AiTask.TRANSCRIPT) }
+    rejected { r.copy(baseUrl="http://192.168.001.2/v1").validate(AiTask.TRANSCRIPT) }
+    rejected { r.copy(baseUrl="http://169.254.169.254/v1").validate(AiTask.TRANSCRIPT) }
+    check(r.copy(baseUrl="http://[::1]:8080/v1").validate(AiTask.TRANSCRIPT).localHttpOptIn)
     rejected { r.copy(baseUrl="https://evil.example/?api_key=secret").validate(AiTask.TRANSCRIPT) }
     val native = r.copy(protocol=AiProtocol.GEMINI, model=AiRoute.GEMINI_TRANSCRIBE_MODEL).validate(AiTask.TRANSCRIPT)
     check(native.isGeminiTranscribe && !native.isGeminiEstimatedTiming)

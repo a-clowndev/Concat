@@ -7,6 +7,7 @@ import android.util.Log
 import app.concat.editor.api.Commands
 import app.concat.editor.ai.jobs.ClipJobStatus
 import app.concat.editor.media.ProjectArchive
+import app.concat.editor.media.smokeMuxDownloadedTracks
 import app.concat.editor.api.ClipKind
 import app.concat.editor.api.CaptionSegment
 import app.concat.editor.ui.editor.SpeechLine
@@ -62,7 +63,6 @@ object Smoke {
                     addOption("--version")
                 }).out.trim()
                 check(Regex("""[0-9]{4}\.[0-9]{2}\.[0-9]{2}.*""").matches(version)) { "Bundled media resolver failed." }
-                com.yausername.ffmpeg.FFmpeg.getInstance().init(app)
                 Log.i(TAG, "smoke: bundled offline media resolver ready ($version)")
                 val transcribers = app.api.models().transcribers
                 mapOf("tiny-q5_1" to 32152673L, "base-q5_1" to 59707625L, "small-q5_1" to 190085487L).forEach { (id, size) ->
@@ -111,7 +111,7 @@ object Smoke {
                     JSONArray().apply { line.words.forEach { word ->
                         put(JSONObject().put("start", word.start).put("end", word.end).put("text", word.text))
                     } }) }
-                output = app.api.captionsPlace(target, cut.id, segments, "bottom", "medium", "concat.highlight", null)
+                output = app.api.captionsPlace(target, cut.id, segments, "bottom", "medium", "concat.citrus", null)
                 check(output.tracks.any { it.captions != null }) { "Native caption lane missing." }
                 output = app.api.apply(target, Commands.batch(listOf(
                     Commands.setClipKey(cut.id, "scale", 0.0, 1.0),
@@ -128,6 +128,10 @@ object Smoke {
                     Commands.setClipKey(bar, "offsetX", 0.0, -0.4455),
                     Commands.setClipKey(bar, "offsetX", 1.0, 0.0))))
                 check(output.clip(bar)?.kind == ClipKind.Shape)
+                applyBrollRibbon(app.api, target, .3, .3, output.fps, output.width.toDouble() / output.height)
+                val styled = applyOpeningTitle(app.api, target, 1.0, "concat.paper", "Native title")
+                check(styled.clips.any { it.kind == ClipKind.Text && it.text?.optString("content") == "Native title" &&
+                    it.keys["rotation"].orEmpty().size >= 2 && it.keys["opacity"].orEmpty().size >= 3 })
                 app.api.save(target)
                 app.api.close(target, save = false)
                 val restored = app.api.open(target)
@@ -144,7 +148,29 @@ object Smoke {
                     val timed = listOf(SpeechLine(.6, 1.3, "Tips penting",
                         listOf(TimedSpeechWord(.6, .85, "Tips"), TimedSpeechWord(.9, 1.3, "penting"))))
                     val opts = defaultClipOptions().copy(export = false, title = true, progress = true, hookZoom = true,
-                        autoEmoji = true, resolution = 720, fps = 30)
+                        autoEmoji = true, resolution = 720, fps = 30, style = "concat.electric")
+                    val recentsBefore = app.api.listProjects().map { it.path }
+                    val previewAt = maxOf(0.0, (media.duration ?: 2.0) - .9)
+                    val sample = renderAiClipNativePreview(app, clip.absolutePath, previewAt, opts, "Native sample", "Smoke test")
+                    try {
+                        val control = renderAiClipNativePreview(app, clip.absolutePath, previewAt,
+                            opts.copy(captions = false, title = false, progress = false, autoEmoji = false), "", "")
+                        try {
+                            check(sample.width == control.width && sample.height == control.height)
+                            val pixels = sample.width * sample.height
+                            val a = IntArray(pixels); val b = IntArray(pixels)
+                            sample.getPixels(a, 0, sample.width, 0, 0, sample.width, sample.height)
+                            control.getPixels(b, 0, control.width, 0, 0, control.width, control.height)
+                            val affected = a.indices.count { k ->
+                                listOf(0, 8, 16).sumOf { shift ->
+                                    kotlin.math.abs((a[k] ushr shift and 255) - (b[k] ushr shift and 255))
+                                } > 48
+                            }
+                            check(affected > 100) { "Native styled preview did not change enough pixels." }
+                        } finally { control.recycle() }
+                    } finally { sample.recycle() }
+                    check(app.api.listProjects().map { it.path } == recentsBefore) { "Native style preview polluted project history." }
+                    Log.i(TAG, "smoke: transient native style preview preserves original project history")
                     val draft = MomentDraft("Corrected title", mapOf(CaptionEditKey(0, 0) to "Info"))
                     val checkpoint = AutoClipReviewStore.forProject(app.filesDir, path)
                     withContext(Dispatchers.IO) {
@@ -168,6 +194,8 @@ object Smoke {
                             check(batchView.clips.any { it.kind == ClipKind.Video && it.keys["scale"].orEmpty().size >= 2 })
                             check(batchView.tracks.any { it.captions != null })
                             check(batchView.clips.any { it.kind == ClipKind.Shape })
+                            check(batchView.clips.any { it.kind == ClipKind.Text && it.text?.optString("content") == "Corrected title" &&
+                                it.keys["scale"].orEmpty().size >= 3 && it.keys["opacity"].orEmpty().size >= 3 })
                         } finally { app.api.close(batchPath, save = false) }
                         check(app.api.get(path).clip(sourceClip.id) == sourceClip)
                         controller.flushReview()
@@ -217,6 +245,8 @@ object Smoke {
                         folder.listFiles()?.firstOrNull { it.isFile && it.nameWithoutExtension == "smoke-asr" }
                     }
                     if (speechFixture != null) {
+                        smokeMuxDownloadedTracks(speechFixture, app.cacheDir)
+                        Log.i(TAG, "smoke: Android H264/AAC split-track mux and sample preservation passed")
                         val speechJobId = queue.smokeEnqueueSource(speechFixture)
                         val result = withTimeout(420_000) {
                             queue.jobs.first { jobs -> jobs.any { it.id == speechJobId &&

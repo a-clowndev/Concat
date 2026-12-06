@@ -1,4 +1,4 @@
-# Dependabot keeps two kinds of pin current, weekly, as pull requests that
+# Dependabot keeps three kinds of pin current, weekly, as pull requests that
 # CI tests like any other:
 #
 # - The actions every workflow uses, each pinned to a commit with its tag
@@ -7,6 +7,8 @@
 #   a week (security updates still come on their own, as they are found),
 #   so a week's bumps are reviewed and tested once rather than twenty
 #   times.
+# - The pinned Android downloader wrapper and its transitive common component;
+#   updates pass the existing mobile CI, including nested native ELF checks.
 #
 # Not covered: the prebuilt libraries in scripts/ci/deps.lock (FFmpeg,
 # ONNX Runtime, the packagers, LLVM, Intel's emulator), which
@@ -32,5 +34,18 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+    commit-message:
+      prefix: build
+
+  - package-ecosystem: gradle
+    directory: /android-native
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    allow:
+      - dependency-name: "io.github.junkfood02.youtubedl-android:*"
+    groups:
+      android-video-import:
+        patterns: ["io.github.junkfood02.youtubedl-android:*"]
     commit-message:
       prefix: build

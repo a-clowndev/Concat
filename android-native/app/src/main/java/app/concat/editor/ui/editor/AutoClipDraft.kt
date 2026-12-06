@@ -10,7 +10,7 @@ internal fun BatchOptions.write(p: Properties, key: String) {
     put("progress", progress); put("emoji", emoji); put("fade", fade); put("aspect", aspect)
     put("reframe", reframe); put("resolution", resolution); put("fps", fps); put("quality", quality)
     put("keywordHighlight", keywordHighlight); put("autoEmoji", autoEmoji); put("hookZoom", hookZoom)
-    put("autoBroll", autoBroll); put("brollTransition", brollTransition); put("captionLayout", captionLayout)
+    put("autoBroll", autoBroll); put("brollTransition", brollTransition); put("captionLayout", captionLayout); put("stockBroll", stockBroll)
     put("assets", brollPaths.size)
     brollPaths.forEachIndexed { i, path -> put("asset.$i", path) }
 }
@@ -23,10 +23,10 @@ internal fun readBatchOptions(p: Properties, key: String): BatchOptions {
         v("aspect", "portrait"), v("reframe", "fit"), n("resolution"), n("fps"), v("quality"),
         b("keywordHighlight", true), b("autoEmoji"), b("hookZoom"),
         List(n("assets").also { require(it in 0..10) }) { v("asset.$it").also { path -> require(path.isNotBlank()) } },
-        b("autoBroll"), b("brollTransition"), v("captionLayout", "style"))
+        b("autoBroll"), b("brollTransition"), v("captionLayout", "style"), b("stockBroll"))
 }
 
-/** Correct a source word or untimed segment without moving/inventing its timestamps. */
+/** Correct a source word or segment within its original timing bounds. */
 internal data class CaptionEditKey(val line: Int, val word: Int) {
     init { require(line >= 0 && word >= -1) }
 }
@@ -47,6 +47,20 @@ internal fun captionEditItems(lines: List<SpeechLine>, from: Double, to: Double,
         }
     }
 
+/** Explicit user edits may split a word. Sub-word timing is estimated inside its
+ * measured interval, never extended or confused with provider timestamps. */
+internal fun splitCorrectedWord(word: TimedSpeechWord, replacement: String): List<TimedSpeechWord> {
+    val parts = replacement.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+    if (parts.isEmpty()) return emptyList()
+    if (parts.size == 1) return listOf(word.copy(text = parts.single()))
+    val total = parts.sumOf { it.length + 1 }.toDouble()
+    var position = word.start
+    return parts.mapIndexed { index, text ->
+        val end = if (index == parts.lastIndex) word.end else
+            position + (word.end - word.start) * (text.length + 1) / total
+        word.copy(start = position, end = end, text = text).also { position = end }
+    }
+}
 internal fun correctedLines(lines: List<SpeechLine>, draft: MomentDraft?): List<SpeechLine> {
     if (draft == null || draft.corrections.isEmpty()) return lines
     return lines.mapIndexedNotNull { i, line ->
@@ -54,9 +68,9 @@ internal fun correctedLines(lines: List<SpeechLine>, draft: MomentDraft?): List<
             val text = draft.corrections[CaptionEditKey(i, -1)] ?: line.text
             line.copy(text = text).takeIf { text.isNotBlank() }
         } else {
-            val words = line.words.mapIndexedNotNull { j, word ->
-                val text = draft.corrections[CaptionEditKey(i, j)] ?: word.text
-                word.copy(text = text).takeIf { text.isNotBlank() }
+            val words = line.words.flatMapIndexed { j, word ->
+                val text = draft.corrections[CaptionEditKey(i, j)] ?: return@flatMapIndexed listOf(word)
+                splitCorrectedWord(word, text)
             }
             if (words.isEmpty()) null else SpeechLine(words.first().start, words.last().end, words.joinToString(" ") { it.text }, words)
         }

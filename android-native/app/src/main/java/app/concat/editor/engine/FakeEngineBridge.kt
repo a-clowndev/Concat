@@ -49,7 +49,7 @@ class FakeEngineBridge(context: Context) : EngineBridge {
         "pill", "parallelogram", "trapezoid", "line", "arrow", "double-arrow",
     )
 
-    internal class Session(val path: String, var view: JSONObject) {
+    internal class Session(val path: String, var view: JSONObject, val temporary: Boolean = false) {
         val undo = ArrayDeque<String>()
         val redo = ArrayDeque<String>()
         val project get() = view.getJSONObject("project")
@@ -86,7 +86,7 @@ class FakeEngineBridge(context: Context) : EngineBridge {
         "project.save" -> session(request).let { session ->
             request.optString("name").takeIf { !request.isNull("name") && it.isNotBlank() }?.let { name ->
                 session.view.getJSONObject("settings").put("name", name.trim())
-                remember(info(session))
+                if (!session.temporary) remember(info(session))
             }
             write(session)
             JSONObject()
@@ -525,10 +525,10 @@ class FakeEngineBridge(context: Context) : EngineBridge {
                     .put("clips", JSONArray()))))
             .put("settings", JSONObject().put("name", name).put("width", video.getInt("width")).put("height", video.getInt("height"))
                 .put("rateNum", video.getLong("rateNum")).put("rateDen", video.getLong("rateDen")))
-        val session = Session(folder.absolutePath, view)
+        val session = Session(folder.absolutePath, view, request.optBoolean("temporary"))
         sessions[session.path] = session
         write(session)
-        remember(info(session))
+        if (!session.temporary) remember(info(session))
         return session.viewOut()
     }
 

@@ -15,21 +15,22 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import app.concat.editor.R
 import app.concat.editor.concat
-import app.concat.editor.media.DirectMediaDownload
+import app.concat.editor.media.PixabayCredentials
 import app.concat.editor.media.PixabayStock
 import app.concat.editor.media.StockVideo
 import app.concat.editor.ui.theme.ConcatColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.io.File
-import org.json.JSONObject
 
 @Composable
 internal fun PixabayPickerDialog(onClose: () -> Unit, onPicked: (File) -> Unit, initialQuery: String = "") {
     val context = LocalContext.current
     val app = context.applicationContext.concat
     val scope = rememberCoroutineScope()
-    var key by remember { mutableStateOf("") } // ephemeral: never written to disk
+    val credentials = remember { PixabayCredentials(context) }
+    var key by remember { mutableStateOf(runCatching { credentials.get() }.getOrDefault("")) }
+    var savedKey by remember { mutableStateOf(credentials.hasKey()) }
     var query by remember { mutableStateOf(initialQuery.take(100)) }
     var results by remember { mutableStateOf<List<StockVideo>>(emptyList()) }
     var running by remember { mutableStateOf(false) }
@@ -43,6 +44,16 @@ internal fun PixabayPickerDialog(onClose: () -> Unit, onPicked: (File) -> Unit, 
             TextButton(onClick = { open("https://pixabay.com/service/license-summary/") }) { Text(stringResource(R.string.phoneAiClip_contentLicense)) }
             OutlinedTextField(key, { key = it.take(200) }, label = { Text(stringResource(R.string.phoneAiClip_yourPixabayApiKey)) },
                 visualTransformation = PasswordVisualTransformation(), singleLine = true, enabled = !running)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(enabled = key.isNotBlank() && !running, onClick = {
+                    status = runCatching { credentials.save(key); savedKey = true; context.getString(R.string.phoneAiClip_stockKeySaved) }
+                        .getOrElse { context.getString(R.string.phoneAiClip_stockKeyError) }
+                }) { Text(stringResource(R.string.phoneAiClip_saveStockKey)) }
+                TextButton(enabled = savedKey && !running, onClick = {
+                    status = runCatching { credentials.save(""); key = ""; savedKey = false; context.getString(R.string.phoneAiClip_stockKeyRemoved) }
+                        .getOrElse { context.getString(R.string.phoneAiClip_stockKeyError) }
+                }) { Text(stringResource(R.string.phoneAiClip_removeStockKey)) }
+            }
             OutlinedTextField(query, { query = it.take(100) }, label = { Text(stringResource(R.string.phoneAiClip_searchVideos)) }, singleLine = true, enabled = !running)
             Button(enabled = key.isNotBlank() && query.isNotBlank() && !running, onClick = {
                 running = true; status = "Searching Pixabay…"
@@ -67,10 +78,7 @@ internal fun PixabayPickerDialog(onClose: () -> Unit, onPicked: (File) -> Unit, 
                         running = true; status = "Downloading selected video…"
                         scope.launch {
                             try {
-                                val file = DirectMediaDownload.download(stock.download, app.mediaDir) { _, _ -> }
-                                File(file.parentFile, file.name + ".source.json").writeText(JSONObject()
-                                    .put("source", "Pixabay").put("id", stock.id).put("author", stock.author)
-                                    .put("page", stock.page).put("tags", stock.tags).put("license", "https://pixabay.com/service/license-summary/").toString())
+                                val file = PixabayStock.downloadAsset(stock, app.mediaDir, File(app.cacheDir, "pixabay-queries"))
                                 onPicked(file)
                             } catch (e: CancellationException) { throw e }
                             catch (_: Exception) { status = "Could not download selected stock video." }

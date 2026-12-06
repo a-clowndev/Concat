@@ -1,6 +1,6 @@
 package app.concat.editor.ai.jobs
 
-import app.concat.editor.ui.editor.BatchOptions
+import app.concat.editor.ui.editor.*
 import java.nio.file.Files
 
 fun main() {
@@ -42,6 +42,60 @@ fun main() {
         check(fallback.get(b.id)?.status == ClipJobStatus.COMPLETE)
         check(dir.listFiles()!!.any { it.name.startsWith("queue.properties.corrupt-") })
         check(ClipJobQueue(file).get(b.id)?.config == config)
-        println("AI Clip queue: 18 checks passed (ordering, single claim, durable restart, same configuration, export phase, safe removal)")
+        // Stopping retains the single active ownership until worker teardown;
+        // reopening a file with STOPPING must never claim a second job.
+        val stoppingFile = dir.resolve("stopping.properties")
+        val stopping = ClipJobQueue(stoppingFile)
+        stopping.add(listOf(a,b))
+        stopping.claim()
+        stopping.progress(a.id, "Ranking", .4f, ClipJobStep.MOMENTS)
+        stopping.update(a.id) { it.copy(project = "/p", localFile = "/source.mp4", notice = "first hour only") }
+        stopping.stopping(a.id)
+        check(stopping.get(a.id)?.status == ClipJobStatus.STOPPING)
+        check(stopping.claim() == null)
+        check(runCatching { stopping.remove(a.id) }.isFailure)
+        stopping.progress(a.id, "Ignored while stopping", .8f, ClipJobStep.EXPORT)
+        check(stopping.get(a.id)?.progress == .4f && stopping.get(a.id)?.step == ClipJobStep.MOMENTS)
+        val restoredStopping = ClipJobQueue(stoppingFile)
+        check(restoredStopping.get(a.id)?.status == ClipJobStatus.PAUSED)
+        check(restoredStopping.get(a.id)?.notice == "first hour only")
+        val reroute = restoredStopping.reconfigure(a.id, config.transcriptPlan, "{new rank}")
+        check(reroute.id == a.id && reroute.project == "/p" && reroute.localFile == "/source.mp4")
+        check(reroute.config.momentPlan == "{new rank}" && reroute.refreshPlans && reroute.status == ClipJobStatus.WAITING)
+        check(ClipJobQueue(stoppingFile).get(a.id) == reroute)
+        val source = AutoClipSource("timeline", "clip", "media", "track", 0.0, 600.0, "/source.mp4", 3700.0)
+        val line = SpeechLine(0.0, 20.0, "fixture")
+        val moment = MomentCandidate(0.0, 20.0, "fixture", 80)
+        val output = MomentOutput(moment.id, 0.0, 20.0, "/output", "content://media/1")
+        val analysis = AutoClipState(source = source, lines = listOf(line), candidates = listOf(moment),
+            selected = setOf(moment.id), trims = mapOf(moment.id to MomentTrim(1.0, 19.0)),
+            drafts = mapOf(moment.id to MomentDraft("old title")), speechModel = config.localModel,
+            transcriptPlanJson = config.transcriptPlan, momentPlanJson = config.momentPlan,
+            resumeToken = "retained-token", outputs = listOf(output))
+        val revisedRank = refreshQueueReview(analysis, reroute.config)
+        check(revisedRank.source == source && revisedRank.lines == listOf(line) && revisedRank.resumeToken == "retained-token")
+        check(revisedRank.outputs == listOf(output) && revisedRank.candidates.isEmpty() && revisedRank.selected == null &&
+            revisedRank.trims.isEmpty() && revisedRank.drafts.isEmpty() && revisedRank.automatic != null)
+        check(refreshQueueReview(revisedRank, reroute.config) == revisedRank)
+        val revisedSpeech = refreshQueueReview(analysis, reroute.config.copy(transcriptPlan = "{new speech}"))
+        check(revisedSpeech.source == source && revisedSpeech.lines.isEmpty() && revisedSpeech.resumeToken != "retained-token")
+        check(revisedSpeech.outputs == listOf(output))
+        check(refreshQueueReview(revisedSpeech, reroute.config.copy(transcriptPlan = "{new speech}")) == revisedSpeech)
+        check(runCatching { refreshQueueReview(analysis.copy(batch = PendingBatch(listOf(moment.id), config.render)), reroute.config) }.isFailure)
+        // Old versions began long-video fallback at 600s; a finished small-model
+        // transcript must remain reusable even if the default policy is now 480s.
+        val older = analysis.copy(speechModel = "small-q5_1")
+        val olderConfig = reroute.config.copy(localModel = "small-q5_1", longVideoBase = true)
+        check(refreshQueueReview(older, olderConfig).lines == listOf(line))
+        check(refreshQueueReview(older, olderConfig).speechModel == "small-q5_1")
+        check(clipQueueAnalysisSeconds(4 * 3600.0, 30.0) == 3600.0)
+        check(clipQueueAnalysisSeconds(3600.1, 30000.0 / 1001.0) <= 3600.0)
+        check(clipQueueAnalysisSeconds(29.95, 30.0) == 898.0 / 30)
+        check(runCatching { clipQueueAnalysisSeconds(Double.NaN, 30.0) }.isFailure)
+        check(recommendedClipModel(8_000_000_000, false) == "small-q5_1")
+        check(recommendedClipModel(4_000_000_000, false) == "base-q5_1")
+        check(recommendedClipModel(2_000_000_000, false) == "tiny-q5_1")
+        check(recommendedClipModel(8_000_000_000, true) == "tiny-q5_1")
+        println("AI Clip queue: 44 checks passed (ordering, STOPPING, exclusive claim, restart, plan revision, checkpoint reuse, source window, RAM model)")
     } finally { dir.deleteRecursively() }
 }

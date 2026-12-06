@@ -199,34 +199,41 @@ private fun ProviderRouteDialog(request: RouteEditor, onClose: () -> Unit, onSav
     var base by remember { mutableStateOf(old?.baseUrl ?: protocol.defaultUrl) }
     var model by remember { mutableStateOf(old?.model.orEmpty()) }
     var alterKey by remember { mutableStateOf(old == null) }
+    var localHttp by remember { mutableStateOf(old?.localHttpOptIn == true) }
     var key by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(onDismissRequest = onClose, title = { Text(if (old == null) "Add provider" else "Edit provider") },
         text = { Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 supported.forEach { option ->
-                    FilterChip(protocol == option, { protocol = option; base = option.defaultUrl; alterKey = true; key = "" },
+                    FilterChip(protocol == option, { protocol = option; base = option.defaultUrl; alterKey = true; key = ""; localHttp = false },
                         label = { Text(option.name) })
                 }
             }
             OutlinedTextField(label, { label = it.take(80) }, label = { Text("Name") }, singleLine = true)
-            OutlinedTextField(base, { base = it.take(2048) }, label = { Text("Base URL") }, singleLine = true)
+            OutlinedTextField(base, { base = it.take(2048); localHttp = false }, label = { Text("Base URL") }, singleLine = true)
             OutlinedTextField(model, { model = it.take(200) }, label = { Text("Model ID") }, singleLine = true)
             if (old != null) Row(verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(alterKey, { alterKey = it; key = "" }); Text("Replace or clear saved key")
             }
             if (alterKey) OutlinedTextField(key, { key = it.take(4096) }, label = { Text("API key (blank clears)") },
                 visualTransformation = PasswordVisualTransformation(), singleLine = true)
-            Text("Use HTTPS. This Android build does not enable cleartext HTTP, including LAN endpoints.", color = ConcatColors.fgMuted, style = ConcatType.label)
+            Text("HTTPS recommended. HTTP is allowed only for literal private LAN/Tailscale IPs or localhost.", color = ConcatColors.fgMuted, style = ConcatType.label)
+            if (base.trim().startsWith("http://", ignoreCase = true)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(localHttp, { localHttp = it })
+                    Text("I trust this local network. HTTP sends audio, transcript, and credentials without encryption.", color = ConcatColors.warn)
+                }
+            }
             error?.let { Text(it, color = ConcatColors.warn) }
         } },
         confirmButton = { TextButton(onClick = {
             try {
                 val route = (old ?: AiRoute(label = label, protocol = protocol, baseUrl = base, model = model))
-                    .copy(label = label, protocol = protocol, baseUrl = base, model = model).validate(request.task)
-                require(java.net.URI(route.baseUrl).scheme == "https") { "Use an HTTPS endpoint on Android." }
+                    .copy(label = label, protocol = protocol, baseUrl = base, model = model,
+                        localHttpOptIn = localHttp && base.trim().startsWith("http://")).validate(request.task)
                 onSave(route, if (alterKey) key else null)
-            } catch (e: Exception) { error = if (e.message == "Use an HTTPS endpoint on Android.") e.message else AiDiagnostics.describe(e) }
+            } catch (e: Exception) { error = if (e is IllegalArgumentException) e.message else AiDiagnostics.describe(e) }
         }) { Text("Save") } }, dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } })
 }
 

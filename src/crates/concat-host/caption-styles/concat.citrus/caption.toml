@@ -1,0 +1,37 @@
+format = 1
+
+[caption]
+id = "concat.citrus"
+name_key = "captionStyle.citrus"
+[caption.names]
+en = "Citrus marker"
+id = "Penanda citrus"
+
+[caption.samples]
+en = "Bright words,\nclear contrast"
+id = "Kata terang,\nkontras jelas"
+
+[layout]
+chars_per_line = 27
+lines = 1
+words_per_line = 4
+max_seconds = 2.8
+
+[look]
+font_family = "Hanken Grotesk"
+font_weight = 850
+color = "#ffffff"
+outline = "#101510"
+outline_width = 0.004
+case = "upper"
+
+[words.spoken]
+color = "#101510"
+plate = "#d9f760"
+
+[words.keyword]
+color = "#ffce70"
+
+[motion]
+kind = "rise"
+seconds = 0.16

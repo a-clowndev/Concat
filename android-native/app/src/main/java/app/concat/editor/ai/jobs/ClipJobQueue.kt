@@ -2,6 +2,8 @@
 package app.concat.editor.ai.jobs
 
 import app.concat.editor.ui.editor.BatchOptions
+import app.concat.editor.ui.editor.AutoClipState
+import app.concat.editor.ui.editor.AutomaticPipeline
 import app.concat.editor.ui.editor.readBatchOptions
 import app.concat.editor.ui.editor.write
 import java.io.File
@@ -13,8 +15,10 @@ import java.util.UUID
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-internal enum class ClipJobStatus { WAITING, RUNNING, PAUSED, CANCELLED, FAILED, REVIEW, COMPLETE }
+internal enum class ClipJobStatus { WAITING, RUNNING, STOPPING, PAUSED, CANCELLED, FAILED, REVIEW, COMPLETE }
 internal enum class ClipJobPhase { ANALYSIS, RENDER }
+internal enum class ClipJobStep { SOURCE, MODEL, TRANSCRIPT, MOMENTS, EXPORT }
+internal val activeClipStatuses = setOf(ClipJobStatus.RUNNING, ClipJobStatus.STOPPING)
 internal enum class ClipInputKind { GALLERY, LINK }
 
 internal data class ClipJobInput(val kind: ClipInputKind, val value: String, val name: String,
@@ -44,10 +48,13 @@ internal data class ClipQueueJob(
     val phase: ClipJobPhase = ClipJobPhase.ANALYSIS,
     val project: String = "", val localFile: String = "",
     val stage: String = "Waiting", val progress: Float = 0f, val error: String = "",
+    val step: ClipJobStep = ClipJobStep.SOURCE,
+    val refreshPlans: Boolean = false,
+    val notice: String = "",
 ) {
     init {
         require(id.matches(Regex("[a-f0-9-]{36}")) && progress.isFinite() && progress in 0f..1f)
-        require(project.length <= 4096 && localFile.length <= 4096 && error.length <= 2000 && stage.length <= 240)
+        require(project.length <= 4096 && localFile.length <= 4096 && error.length <= 2000 && stage.length <= 240 && notice.length <= 400)
     }
 }
 
@@ -57,7 +64,7 @@ internal class ClipJobQueue(private val file: File) {
     var recoveredFromBackup = false
         private set
     private val mutable = MutableStateFlow(loadRecoverable().map {
-        if (it.status == ClipJobStatus.RUNNING) it.copy(status = ClipJobStatus.PAUSED, stage = "Interrupted · resume when ready",
+        if (it.status in activeClipStatuses) it.copy(status = ClipJobStatus.PAUSED, stage = "Interrupted · resume when ready",
             error = "Android stopped the worker. Completed checkpoints are preserved.") else it
     })
     val jobs = mutable.asStateFlow()
@@ -72,9 +79,9 @@ internal class ClipJobQueue(private val file: File) {
     @Synchronized fun get(id: String): ClipQueueJob? = mutable.value.firstOrNull { it.id == id }
 
     @Synchronized fun claim(): ClipQueueJob? {
-        if (mutable.value.any { it.status == ClipJobStatus.RUNNING }) return null
+        if (mutable.value.any { it.status in activeClipStatuses }) return null
         val next = mutable.value.firstOrNull { it.status == ClipJobStatus.WAITING } ?: return null
-        return update(next.id) { it.copy(status = ClipJobStatus.RUNNING, stage = "Preparing", progress = 0f, error = "") }
+        return update(next.id) { it.copy(status = ClipJobStatus.RUNNING, stage = "Preparing", progress = 0f, error = "", step = if (it.phase == ClipJobPhase.RENDER) ClipJobStep.EXPORT else ClipJobStep.SOURCE) }
     }
 
     @Synchronized fun update(id: String, change: (ClipQueueJob) -> ClipQueueJob): ClipQueueJob {
@@ -86,10 +93,31 @@ internal class ClipJobQueue(private val file: File) {
     }
 
     /** Progress is live; phase, paths and terminal states are persisted at every transition. */
-    @Synchronized fun progress(id: String, stage: String, value: Float) {
+    @Synchronized fun progress(id: String, stage: String, value: Float, step: ClipJobStep? = null) {
         val before = get(id) ?: return
         if (before.status != ClipJobStatus.RUNNING) return
-        mutable.value = mutable.value.map { if (it.id == id) it.copy(stage = stage.take(240), progress = value.coerceIn(0f, 1f)) else it }
+        val next = mutable.value.map { if (it.id == id) it.copy(stage = stage.take(240), progress = value.coerceIn(0f, 1f),
+            step = if (step != null && step.ordinal > it.step.ordinal) step else it.step) else it }
+        if (next.first { it.id == id }.step != before.step) set(next)
+        else mutable.value = next
+    }
+
+    @Synchronized fun stopping(id: String): ClipQueueJob = update(id) {
+        require(it.status in activeClipStatuses)
+        it.copy(status = ClipJobStatus.STOPPING, stage = "Stopping · saving completed work")
+    }
+
+    /** Provider reconfiguration is an explicit exception to immutable job settings.
+     * The durable refreshPlans marker forces idempotent review invalidation before claiming work. */
+    @Synchronized fun reconfigure(id: String, transcriptPlan: String, momentPlan: String, localModel: String? = null): ClipQueueJob {
+        val before = requireNotNull(get(id))
+        require(before.phase == ClipJobPhase.ANALYSIS &&
+            before.status in setOf(ClipJobStatus.PAUSED, ClipJobStatus.CANCELLED, ClipJobStatus.FAILED))
+        val after = before.copy(config = before.config.copy(transcriptPlan = transcriptPlan, momentPlan = momentPlan, localModel = localModel ?: before.config.localModel),
+            status = ClipJobStatus.WAITING, stage = "Waiting · updated AI settings", progress = 0f,
+            error = "", refreshPlans = true, step = ClipJobStep.SOURCE)
+        set(mutable.value.map { if (it.id == id) after else it })
+        return after
     }
 
     @Synchronized fun requeue(id: String): ClipQueueJob = update(id) {
@@ -115,13 +143,13 @@ internal class ClipJobQueue(private val file: File) {
     }
 
     @Synchronized fun remove(id: String) {
-        require(get(id)?.status != ClipJobStatus.RUNNING) { "Pause the active job first." }
+        require(get(id)?.status !in activeClipStatuses) { "Pause the active job first." }
         set(mutable.value.filterNot { it.id == id })
     }
 
     private fun set(list: List<ClipQueueJob>) {
         require(list.size <= 200 && list.map { it.id }.distinct().size == list.size)
-        require(list.count { it.status == ClipJobStatus.RUNNING } <= 1)
+        require(list.count { it.status in activeClipStatuses } <= 1)
         save(list)
         mutable.value = list
     }
@@ -154,6 +182,7 @@ internal class ClipJobQueue(private val file: File) {
             put("transcriptPlan", j.config.transcriptPlan); put("momentPlan", j.config.momentPlan); put("longVideoBase", j.config.longVideoBase)
             j.config.render.write(p, "$key.render")
             put("project", j.project); put("localFile", j.localFile); put("stage", j.stage); put("progress", j.progress); put("error", j.error)
+            put("step", j.step.name); put("refreshPlans", j.refreshPlans); put("notice", j.notice)
         }
         val parent = requireNotNull(file.parentFile)
         check(parent.isDirectory || parent.mkdirs())
@@ -185,9 +214,63 @@ internal class ClipJobQueue(private val file: File) {
             val config = ClipJobConfig(v("localModel"), v("language"), v("target").toDouble(), v("limit").toInt(),
                 v("automatic").toBooleanStrict(), v("transcriptPlan"), v("momentPlan"), readBatchOptions(p, "$key.render"), p.getProperty("$key.longVideoBase", "false").toBooleanStrict())
             ClipQueueJob(input, config, v("id"), v("created").toLong(), ClipJobStatus.valueOf(v("status")),
-                ClipJobPhase.valueOf(v("phase")), v("project"), v("localFile"), v("stage"), v("progress").toFloat(), v("error"))
-        }.also { require(it.map { job -> job.id }.distinct().size == it.size && it.count { job -> job.status == ClipJobStatus.RUNNING } <= 1) }
+                ClipJobPhase.valueOf(v("phase")), v("project"), v("localFile"), v("stage"), v("progress").toFloat(), v("error"),
+                p.getProperty("$key.step")?.let(ClipJobStep::valueOf) ?: ClipJobStep.SOURCE,
+                p.getProperty("$key.refreshPlans", "false").toBooleanStrict(), p.getProperty("$key.notice", ""))
+        }.also { require(it.map { job -> job.id }.distinct().size == it.size && it.count { job -> job.status in activeClipStatuses } <= 1) }
     }
 
     private companion object { const val MAX_BYTES = 32L * 1024 * 1024 }
+}
+
+/** Reconfigure a paused analysis, never destructive to an in-flight export.
+ * Keep the exact source, native projects, outputs and usable speech when only
+ * ranking has changed. A repeated call after process death is idempotent. */
+internal fun refreshQueueReview(previous: AutoClipState, config: ClipJobConfig): AutoClipState {
+    if (previous.source == null) return previous
+    // Retain an already chosen compatible model/fallback, including jobs
+    // created under an earlier long-video threshold. Finished transcripts
+    // remain valid even if their local model has since been uninstalled.
+    val small = config.localModel in setOf("small", "small-q5_1")
+    val modelExpected = when {
+        previous.speechModel == config.localModel ||
+            (small && config.longVideoBase && previous.speechModel == "base-q5_1") -> previous.speechModel
+        config.longVideoBase && previous.source.length > 480 && small -> "base-q5_1"
+        else -> config.localModel
+    }
+    val speechChanged = previous.transcriptPlanJson != config.transcriptPlan ||
+        (previous.lines.isEmpty() && modelExpected.isNotBlank() && previous.speechModel != modelExpected)
+    val rankChanged = speechChanged || previous.momentPlanJson != config.momentPlan
+    if (!rankChanged) return previous
+    require(previous.batch == null && previous.pending.isEmpty()) {
+        "Resume or finish the pending export before changing AI settings."
+    }
+    return previous.copy(
+        running = false, stage = "", progress = 0f, error = null, quotaPaused = false,
+        lines = if (speechChanged) emptyList() else previous.lines,
+        transcriptProvider = if (speechChanged) "" else previous.transcriptProvider,
+        transcriptPlanJson = config.transcriptPlan,
+        speechModel = if (speechChanged) modelExpected else previous.speechModel,
+        resumeToken = if (speechChanged) UUID.randomUUID().toString() else previous.resumeToken,
+        candidates = emptyList(), selected = null, trims = emptyMap(), drafts = emptyMap(),
+        momentProvider = "", momentPlanJson = config.momentPlan,
+        automatic = if (config.automatic) AutomaticPipeline(config.target, config.count,
+            (previous.automatic?.options ?: previous.jobOptions ?: config.render).copy(export = true)) else null,
+        target = config.target, limit = config.count,
+        jobOptions = previous.jobOptions ?: config.render
+    )
+}
+
+/** Recommend a multilingual, phone-sized model rather than downloading a large
+ * model because it appears first in the registry. User preference still wins. */
+internal fun recommendedClipModel(totalMem: Long, lowRam: Boolean): String = when {
+    lowRam || totalMem < 3_000_000_000L -> "tiny-q5_1"
+    totalMem >= 5_500_000_000L -> "small-q5_1"
+    else -> "base-q5_1"
+}
+
+/** Limit analysis, not file import or the source media itself. */
+internal fun clipQueueAnalysisSeconds(duration: Double, fps: Double): Double {
+    require(duration.isFinite() && duration > 0 && fps.isFinite() && fps > 0)
+    return (kotlin.math.floor(minOf(duration, 3600.0) * fps) / fps).coerceAtMost(3600.0).also { require(it > 0) }
 }

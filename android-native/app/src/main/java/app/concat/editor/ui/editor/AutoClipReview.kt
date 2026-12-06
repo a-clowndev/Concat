@@ -115,6 +115,7 @@ internal data class BatchOptions(
     val autoEmoji: Boolean = false, val hookZoom: Boolean = false,
     val brollPaths: List<String> = emptyList(), val autoBroll: Boolean = false,
     val brollTransition: Boolean = false, val captionLayout: String = "style",
+    val stockBroll: Boolean = false,
 ) {
     init {
         require(aspect in setOf("source", "portrait", "landscape", "square"))
@@ -132,12 +133,13 @@ internal data class BatchOptions(
 
     fun legacyCompatible() = aspect == "portrait" && reframe == "fit" && resolution == 0 && fps == 0 &&
         quality.isEmpty() && keywordHighlight && !autoEmoji && !hookZoom && brollPaths.isEmpty() &&
-        !autoBroll && !brollTransition && captionLayout == "style"
+        !autoBroll && !brollTransition && captionLayout == "style" && !stockBroll
 
     fun fingerprint(): String = java.security.MessageDigest.getInstance("SHA-256")
         .digest(listOf(captions, style, placement, title, watermark, zoom, broll, progress, emoji, fade,
             aspect, reframe, resolution, fps, quality, keywordHighlight, autoEmoji, hookZoom,
             brollPaths.joinToString("\u0001"), autoBroll, brollTransition, captionLayout)
+            .let { if (stockBroll) it + "stock-broll-v1" else it }
             .joinToString("\u0000").toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 }

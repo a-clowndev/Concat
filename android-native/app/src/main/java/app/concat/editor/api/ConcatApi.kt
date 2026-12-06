@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /** A file's sound outline: `media.peaks`. */
 class Peaks(val min: FloatArray, val max: FloatArray, val perSecond: Float)
@@ -67,6 +68,25 @@ class ConcatApi(val engine: EngineBridge) {
         // The reply is the editor view, which names no folder; recents put
         // the new project first.
         return listProjects().firstOrNull { it.name == name }?.path ?: throw ApiException("failed", "the new project is not in recents")
+    }
+
+    /**
+     * Opens a short-lived native render project without adding a recent entry.
+     * The caller owns an isolated parent directory and cleans it up once closed.
+     * Restrict the requested name so the native folder spelling is predictable,
+     * including if cancellation arrives while the synchronous engine call runs.
+     */
+    internal suspend fun createTemporaryProject(
+        location: File, name: String, width: Int, height: Int, rateNum: Long, rateDen: Long,
+    ): String {
+        require(name.matches(Regex("[A-Za-z][A-Za-z0-9_-]{0,79}")))
+        val path = File(location, name).absolutePath
+        require(location.isDirectory && !File(path).exists())
+        request(method("project.create").put("location",location.absolutePath).put("name",name).put("temporary",true)
+            .put("video",JSONObject().put("width",width).put("height",height)
+                .put("rateNum",rateNum).put("rateDen",rateDen)))
+        check(get(path).name == name) { "Scratch project could not be identified." }
+        return path
     }
 
     suspend fun open(path: String) = view(method("project.open").put("path", path))

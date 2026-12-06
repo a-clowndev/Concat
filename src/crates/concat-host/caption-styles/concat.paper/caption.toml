@@ -1,0 +1,36 @@
+format = 1
+
+[caption]
+id = "concat.paper"
+name_key = "captionStyle.paper"
+[caption.names]
+en = "Paper cut"
+id = "Potongan kertas"
+
+[caption.samples]
+en = "Printed words,\npaper accents"
+id = "Kata cetak,\naksen kertas"
+
+[layout]
+chars_per_line = 28
+lines = 1
+words_per_line = 4
+max_seconds = 3.2
+
+[look]
+font_family = "Hanken Grotesk"
+font_weight = 800
+color = "#241c13"
+plate = "#fff0ce"
+plate_radius = 0.001
+case = "upper"
+
+[words.spoken]
+color = "#7f2d14"
+
+[words.keyword]
+color = "#245448"
+
+[motion]
+kind = "rise"
+seconds = 0.15

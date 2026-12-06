@@ -151,6 +151,7 @@ mod tests {
             .call(&Request::ProjectCreate {
                 location,
                 name: "Remote".to_owned(),
+                temporary: false,
                 video: None,
             })
             .expect("creates");

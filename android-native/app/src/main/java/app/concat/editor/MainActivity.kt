@@ -24,6 +24,7 @@ import app.concat.editor.ui.EngineFailedScreen
 import app.concat.editor.ui.editor.EditorScreen
 import app.concat.editor.ui.projects.ProjectsScreen
 import app.concat.editor.ui.projects.AiClipQueueScreen
+import app.concat.editor.ui.projects.AiClipJobNotificationDialog
 import app.concat.editor.ui.settings.SettingsScreen
 import app.concat.editor.ui.settings.AppLanguage
 import app.concat.editor.ui.theme.ConcatTheme
@@ -33,6 +34,14 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private var incomingQueue by mutableStateOf(false)
     private var incomingLink by mutableStateOf<String?>(null)
+    private var incomingJob by mutableStateOf<String?>(null)
+    private var incomingDetail by mutableStateOf(false)
+
+    private fun acceptQueueIntent(intent: Intent?) {
+        incomingJob = intent?.getStringExtra("aiClipJobId")?.takeIf { it.matches(Regex("[a-f0-9-]{36}")) }
+        incomingQueue = intent?.getBooleanExtra("aiClipQueue", false) == true || incomingJob != null
+        incomingDetail = incomingJob != null
+    }
 
     private fun acceptShare(intent: Intent?) {
         if (intent?.action != Intent.ACTION_SEND || intent.type != "text/plain") return
@@ -46,7 +55,13 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         acceptShare(intent)
-        incomingQueue = intent.getBooleanExtra("aiClipQueue", false)
+        acceptQueueIntent(intent)
+    }
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("pendingAiClipQueue", incomingQueue)
+        outState.putString("pendingAiClipJob", incomingJob)
+        outState.putBoolean("pendingAiClipDetail", incomingDetail)
+        super.onSaveInstanceState(outState)
     }
     override fun attachBaseContext(newBase: Context) = super.attachBaseContext(AppLanguage.wrap(newBase))
 
@@ -57,7 +72,12 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) { acceptShare(intent); incomingQueue = intent.getBooleanExtra("aiClipQueue", false) }
+        if (savedInstanceState == null) { acceptShare(intent); acceptQueueIntent(intent) }
+        else {
+            incomingQueue = savedInstanceState.getBoolean("pendingAiClipQueue")
+            incomingJob = savedInstanceState.getString("pendingAiClipJob")
+            incomingDetail = savedInstanceState.getBoolean("pendingAiClipDetail")
+        }
         // For a run driven over adb: --es open <project folder> [--es tool captions|speech]
         val opening = intent.getStringExtra("open")
         val openingTool = intent.getStringExtra("tool")
@@ -88,13 +108,18 @@ class MainActivity : ComponentActivity() {
                 var settings by rememberSaveable { mutableStateOf(false) }
                 var queue by rememberSaveable { mutableStateOf(false) }
                 val path = open
-                androidx.compose.runtime.LaunchedEffect(incomingQueue, path) { if (incomingQueue && path == null) { settings = false; queue = true; incomingQueue = false } }
+                androidx.compose.runtime.LaunchedEffect(incomingQueue, path, incomingJob) {
+                    if (incomingQueue && path == null) {
+                        settings = false; queue = true; incomingQueue = false; incomingDetail = false
+                    }
+                }
                 if (path == null && settings) {
                     SettingsScreen(onBack = { settings = false })
                 } else if (path == null && queue) {
                     AiClipQueueScreen(onBack = { queue = false }, onOpen = { project, startTool ->
                         if (!concat.clipQueue.isLocked(project)) { session += 1; tool = startTool; open = project }
-                    }, incomingLink = incomingLink, onLinkConsumed = { incomingLink = null })
+                    }, incomingLink = incomingLink, onLinkConsumed = { incomingLink = null },
+                        incomingJobId = incomingJob, onJobConsumed = { incomingJob = null })
                 } else if (path == null) {
                     ProjectsScreen(
                         onOpen = { project, startTool ->
@@ -113,6 +138,9 @@ class MainActivity : ComponentActivity() {
                         tool = null
                     }, startTool = tool, incomingLink = incomingLink,
                         onLinkConsumed = { incomingLink = null })
+                    if (incomingDetail && incomingJob != null) AiClipJobNotificationDialog(
+                        requireNotNull(incomingJob), onQueueAfterClose = { incomingDetail = false },
+                        onDismiss = { incomingDetail = false; incomingQueue = false; incomingJob = null })
                 }
             }
         }

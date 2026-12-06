@@ -59,7 +59,7 @@ fun main() {
         check(store.load() == automatic)
         check(runCatching { AutomaticPipeline(30.0, 2) }.isFailure)
         val rich = options.copy(aspect = "portrait", reframe = "face", resolution = 1080, quality = "Higher",
-            autoEmoji = true, hookZoom = true, brollPaths = listOf("/a.mp4", "/b.jpg"), autoBroll = true, brollTransition = true)
+            autoEmoji = true, hookZoom = true, brollPaths = listOf("/a.mp4", "/b.jpg"), autoBroll = true, brollTransition = true, stockBroll = true)
         val draft = MomentDraft("Edited title", mapOf(CaptionEditKey(0, 0) to "Dua", CaptionEditKey(0, 1) to ""))
         val restored = enhanced.copy(trims = mapOf(first.id to MomentTrim(0.0, 25.0)),
             transcriptPlanJson = "route snapshot", momentPlanJson = "rank snapshot", jobOptions = rich,
@@ -70,6 +70,11 @@ fun main() {
         check(correctedLines(enhanced.lines, draft).single().words.single() == TimedSpeechWord(0.0, 0.9, "Dua"))
         check(outputFingerprint(rich, first, draft) != outputFingerprint(rich, first, draft.copy(title = "Changed")))
         check(outputFingerprint(rich, first, draft) != outputFingerprint(rich, first, draft.copy(corrections = emptyMap())))
+        val multi = correctedLines(enhanced.lines, MomentDraft(corrections = mapOf(CaptionEditKey(0, 0) to "dua kata"))).single().words
+        check(multi.map { it.text } == listOf("dua", "kata", "words"))
+        check(multi[0].start == 0.0 && multi[0].end == multi[1].start && multi[1].end == 0.9 && multi[2].start == 1.0)
+        check(multi.all { it.end > it.start })
+        check(rich.fingerprint() != rich.copy(stockBroll = false).fingerprint())
         check(captionEditItems(enhanced.lines, 0.0, 2.0, draft).map { it.text } == listOf("Dua", ""))
         check(planMomentAppend(source, 30.0, 0.0, listOf(first), mapOf(first.id to MomentTrim(0.0, 25.0))).single().duration == 25.0)
         check(runCatching { planMomentAppend(source, 30.0, 0.0, listOf(first), mapOf(first.id to MomentTrim(0.0, 91.0))) }.isFailure)
@@ -97,5 +102,5 @@ fun main() {
         store.save(AutoClipState())
         check(store.load() == AutoClipState() && !file.exists())
     } finally { dir.deleteRecursively() }
-    println("Auto Clip review: 39 checks passed (trim, preview, identity, append recovery, undo/redo and disk)")
+    println("Auto Clip review: 43 checks passed (trim, preview, identity, append recovery, undo/redo and disk)")
 }

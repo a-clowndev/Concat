@@ -425,6 +425,7 @@ Preferensi editorial pengguna (jika ada, tetap ikuti schema dan batas indeks): $
     }
 
     suspend fun chat(route: AiRoute, key: String, instruction: String, transcript: String): String {
+        route.validate(AiTask.MOMENT)
         return AiRequests.request(route,(instruction+transcript).toByteArray(Charsets.UTF_8).size+512) { when (route.protocol) {
             AiProtocol.OPENAI -> {
                 val messages = JSONArray().put(JSONObject().put("role", "system").put("content", instruction))

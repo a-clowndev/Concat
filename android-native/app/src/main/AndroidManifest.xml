@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- The export's foreground service and its progress notification. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -24,6 +25,7 @@
 
     <application
         android:name=".ConcatApplication"
+        android:usesCleartextTraffic="true"
         android:label="Concat"
         android:icon="@mipmap/ic_launcher"
         android:localeConfig="@xml/locales_config"
