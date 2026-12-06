@@ -226,7 +226,9 @@ internal class AutoClipViewModel(application: Application, private val path: Str
             speechModel = model.orEmpty(), language = language ?: "auto", resumeToken = UUID.randomUUID().toString(),
             automatic = automatic, target = automatic?.target ?: target, limit = automatic?.count ?: count,
             transcriptPlanJson = transcriptPlan.json().toString(), momentPlanJson = momentPlan.json().toString(),
-            jobOptions = jobOptions ?: automatic?.options)
+            jobOptions = jobOptions ?: automatic?.options, analysisId = UUID.randomUUID().toString(),
+            originProject = File(path).absolutePath,
+            sourceAssetPath = File(source.path).let { if (it.isAbsolute) it else File(path, it.path) }.absolutePath)
         runTranscription()
     }
 
@@ -388,6 +390,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         remoteJob = viewModelScope.launch {
             try {
                 check(source.matches(api.get(path))) { "Source changed. Select it again." }
+                verifiedAsset()
                 checkpoint()
                 val plan = snapshot.transcriptPlanJson.takeIf { it.isNotBlank() }?.let { AiPlan.fromJson(it) } ?: ai.plan(AiTask.TRANSCRIPT)
                 if (!plan.remote) { startNative(snapshot, source); return@launch }
@@ -455,7 +458,6 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         state.update { it.copy(running = true, stage = "Ranking moments", progress = 0f, error = null, quotaPaused = false) }
         remoteJob = viewModelScope.launch {
             try {
-                check(source.matches(api.get(path))) { "Source changed. Start a new analysis." }
                 val plan = before.momentPlanJson.takeIf { it.isNotBlank() }?.let { AiPlan.fromJson(it) } ?: ai.plan(AiTask.MOMENT)
                 val result = withContext(AiWaitContext { stage -> state.update { it.copy(stage = stage) } }) {
                     runAiPlan(plan, "Local",
@@ -583,6 +585,19 @@ internal class AutoClipViewModel(application: Application, private val path: Str
     }
 
     /** Each output uses a fresh native project, independent of the input project's edits. */
+    /** Never silently use another video for an existing transcript. */
+    private suspend fun verifiedAsset(): File {
+        val snapshot = state.value
+        val file = requireNotNull(snapshot.assetFile(path)) { "No source file." }
+        val actual = withContext(Dispatchers.IO) { SourceAssetIdentity.read(file) }
+        require(snapshot.sourceIdentity == null || snapshot.sourceIdentity == actual) {
+            "Source file content changed. Relink the original video."
+        }
+        // Legacy reviews can only establish identity from their recorded original path.
+        state.update { it.copy(sourceAssetPath = file.absolutePath, sourceIdentity = actual) }
+        return file
+    }
+
     fun separateOutputs(editor: EditorViewModel?, chosen: List<MomentCandidate>, export: Boolean,
         captions: Boolean, style: String, placement: String, title: Boolean, watermark: String, zoom: Boolean,
         brollFile: File? = null, leaseHeld: Boolean = false, resume: Boolean = false,
@@ -613,10 +628,8 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         val work: suspend () -> ProjectView? = {
             try {
                 checkpoint()
-                val original = api.get(path)
-                check(source.matches(original)) { "Original source changed." }
-                val file = File(source.path).let { if (it.isAbsolute) it else File(path, source.path) }
-                check(file.isFile) { "Source file not found." }
+                val file = verifiedAsset()
+                checkpoint()
                 require(batchOptions.layoutReady && batchOptions.managedAssets.all { File(it).isFile }) {
                     "Saved layout/B-roll media is missing. Clear the batch and rebind its media."
                 }
@@ -959,7 +972,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                     state.update { it.copy(batch = null) }
                     checkpoint()
                 }
-                api.get(path)
+                if (editor != null) api.get(path) else null
             } catch (e: CancellationException) {
                 if (batchExporting) app.exports.cancel()
                 if (!batchCancel) throw e else null
@@ -1109,9 +1122,10 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
     var target by remember(state.target) { mutableDoubleStateOf(state.target) }
     var count by remember(state.limit) { mutableIntStateOf(state.limit) }
     val actualIds = view?.clips.orEmpty().filter { it.mediaId == source?.media }.map { it.id }.toSet()
-    val available = state.candidates.filterNot { state.added(it, actualIds) }
+    val available = state.candidates
     val checked = state.selected ?: available.map { it.id }.toSet()
     val selected = available.filter { it.id in checked }
+    val appendSelected = state.appendable(selected, actualIds)
     var expanded by remember { mutableStateOf<MomentId?>(null) }
     var captionStyle by remember { mutableStateOf("concat.highlight") }
     var captionPlacement by remember { mutableStateOf("bottom") }
@@ -1140,7 +1154,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
     val sourceValid = view != null && source?.matches(view) == true
     val busy = state.running || editing.busy
     val needsRecovery = state.pending.isNotEmpty()
-    val canResumeBatch = !busy && !needsRecovery && sourceValid
+    val canResumeBatch = !busy && !needsRecovery && source != null
     val canReview = canResumeBatch && state.batch == null && state.automatic == null
     val app = LocalContext.current.applicationContext.concat
     val activityContext = LocalContext.current
@@ -1294,14 +1308,14 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                         TextButton(onClick = model::cancel) { Text(stringResource(R.string.phoneAiClip_cancel)) }
                     }
                 } else {
-                    if (!sourceValid) Text(stringResource(R.string.phoneAiClip_theOriginalSourceClipWas), color = ConcatColors.warn)
+                    if (!sourceValid) Text("Source clip is no longer on the timeline. Saved moments are still available; append requires the original clip.", color = ConcatColors.warn)
                     if (needsRecovery) {
                         Text(stringResource(R.string.phoneAiClip_aPreviousAppendMustBe), color = ConcatColors.warn)
                         OutlinedButton(onClick = { view?.let { model.reconcile(editor, it) } },
                             enabled = view?.timelineId == source.timeline && !editing.busy) { Text(stringResource(R.string.phoneAiClip_retryRecovery)) }
                     } else if (state.lines.isEmpty()) {
                         Text(stringResource(R.string.phoneAiClip_noCompletedTranscriptIsAvailable), color = ConcatColors.fgMuted)
-                        if (state.automatic == null) Button(onClick = model::resumeTranscription, enabled = canReview) { Text(stringResource(R.string.phoneAiClip_resumeTranscription)) }
+                        if (state.automatic == null) Button(onClick = model::resumeTranscription, enabled = canReview && sourceValid) { Text(stringResource(R.string.phoneAiClip_resumeTranscription)) }
                     } else {
                         if (state.transcriptProvider.isNotBlank()) Text("Transcript · ${state.transcriptProvider}", color = ConcatColors.fgMuted)
                         Text(if (momentPlan.remote) "Remote ranking · " + momentPlan.routes.filter { it.enabled }.joinToString { it.label }.ifBlank { "No active route" } else "Local ranking",
@@ -1374,9 +1388,9 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Checkbox(checked = !added && moment.id in checked,
+                                    Checkbox(checked = moment.id in checked,
                                         onCheckedChange = { yes -> model.selectMoments(if (yes) checked + moment.id else checked - moment.id) },
-                                        enabled = canReview && !added)
+                                        enabled = canReview)
                                     Box(Modifier.size(width = 76.dp, height = 54.dp).clip(RoundedCornerShape(6.dp))
                                         .background(ConcatColors.well), contentAlignment = Alignment.Center) {
                                         if (thumb != null) Image(thumb, "Moment ${index + 1} thumbnail",
@@ -1420,13 +1434,13 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                         onClick = { preview?.let { editor.scrubTo(it.first) } }) { Text(stringResource(R.string.phoneAiClip_start)) }
                                     TextButton(enabled = canReview && preview != null,
                                         onClick = { preview?.let { editor.scrubTo(it.second) } }) { Text(stringResource(R.string.phoneAiClip_end)) }
-                                    TextButton(enabled = canReview && !added, onClick = { quickMoment = moment }) { Text("Quick Edit") }
-                                    TextButton(enabled = canReview && !added,
+                                    TextButton(enabled = canReview, onClick = { quickMoment = moment }) { Text("Quick Edit") }
+                                    TextButton(enabled = canReview,
                                         onClick = { expanded = if (expanded == moment.id) null else moment.id }) {
                                         Text(if (expanded == moment.id) "Done" else "Trim")
                                     }
                                 }
-                                if (expanded == moment.id && !added) {
+                                if (expanded == moment.id) {
                                     Text(stringResource(R.string.phoneAiClip_trimAcrossTheSourceStart), color = ConcatColors.fgMuted, style = ConcatType.label)
                                     val lower = minOf(actual.start, (moment.start - 30).coerceAtLeast(0.0))
                                     val upper = maxOf(actual.end, (moment.end + 30).coerceAtMost(source.length))
@@ -1449,8 +1463,8 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                 }
                             }
                         }
-                        Button(onClick = { editor.stopMomentPreview(); model.append(editor, selected) {} },
-                            enabled = canReview && selected.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
+                        Button(onClick = { editor.stopMomentPreview(); model.append(editor, appendSelected) {} },
+                            enabled = canReview && sourceValid && appendSelected.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
                             Text(stringResource(R.string.phoneAiClip_appendSelectedToTimeline))
                         }
                         OutlinedButton(onClick = { batchOptions = !batchOptions },

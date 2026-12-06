@@ -134,9 +134,10 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
             jobs.value.forEach { job -> retain(job.localFile); job.config.render.managedAssets.forEach(::retain) }
             // All saved reviews, including ones whose queue record was removed.
             withContext(Dispatchers.IO) {
-                File(app.filesDir, "auto-clip-reviews").listFiles().orEmpty().filter { it.extension == "properties" }.forEach { file ->
-                    val review = AutoClipReviewStore(file).load() // fail closed on corrupted review
+                AutoClipReviewStore.all(app.filesDir).forEach { store ->
+                    val review = store.load() // fail closed on corrupted review
                     review.source?.path?.takeIf { File(it).isAbsolute }?.let(::retain)
+                    review.sourceAssetPath.takeIf { it.isNotBlank() }?.let(::retain)
                     review.resumeToken.takeIf { it.isNotBlank() }?.let { resumeTokens += it }
                     (listOf(review.jobOptions, review.automatic?.options, review.batch?.options) + review.drafts.values.map { it.renderOverride }).filterNotNull()
                         .flatMap { it.managedAssets }.forEach(::retain)
@@ -469,6 +470,11 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
     }
 
     private suspend fun prepare(repo: ClipJobQueue, job: ClipQueueJob): AutoClipSource {
+        // A completed transcript belongs to its saved analysis, not a mutable timeline.
+        if (job.project.isNotBlank()) {
+            val saved = withContext(Dispatchers.IO) { AutoClipReviewStore.forProject(app.filesDir, job.project).load() }
+            if (saved.source != null && saved.lines.isNotEmpty()) return saved.source
+        }
         val file = sourceFile(repo, job)
         var path = requireNotNull(repo.get(job.id)).project
         val name = ("AI Clip " + job.input.name.substringBeforeLast('.').take(40) + " " + job.id.take(8))

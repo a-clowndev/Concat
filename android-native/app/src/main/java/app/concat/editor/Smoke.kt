@@ -209,6 +209,49 @@ object Smoke {
                         if (!controller.state.value.running) controller.releaseQueueController()
                         app.analysis.finish(owner)
                     }
+                    // P0 regression: remove the original timeline clip, then close its project.
+                    // The analysis and source asset must still create a standalone native project.
+                    val detachedPath = app.api.createProject(app.projectsDir.absolutePath, "smoke-detached-${System.nanoTime()}", 1080, 1920, 30)
+                    val detachedMedia = app.api.import(detachedPath, clip.absolutePath)
+                    val detachedId = checkNotNull(detachedMedia.createdId)
+                    val detachedView = app.api.apply(detachedPath, JSONObject().put("op", "addMomentRanges")
+                        .put("mediaId", detachedId).put("trackId", detachedMedia.tracks.first().id).put("start", 0.0)
+                        .put("ranges", JSONArray().put(JSONArray().put(0.0).put(2.0))))
+                    val detachedClip = detachedView.clips.single { it.kind == ClipKind.Video }
+                    val detachedSource = checkNotNull(AutoClipSource.capture(detachedView, detachedClip.id))
+                    val detachedStore = AutoClipReviewStore.forProject(app.filesDir, detachedPath)
+                    val detachedOptions = opts.copy(captions = false, title = false, progress = false, hookZoom = false, autoEmoji = false)
+                    withContext(Dispatchers.IO) {
+                        detachedStore.save(AutoClipState(source = detachedSource, candidates = listOf(candidate), lines = timed,
+                            sourceIdentity = SourceAssetIdentity.read(clip), selected = setOf(candidate.id)))
+                    }
+                    app.api.apply(detachedPath, Commands.removeClips(listOf(detachedClip.id)))
+                    app.api.save(detachedPath)
+                    check(app.api.get(detachedPath).clips.none { it.id == detachedClip.id })
+                    app.api.close(detachedPath, save = false)
+                    val detachedOwner = "smoke-detached"
+                    check(app.analysis.begin(detachedOwner) {})
+                    val detachedController = AutoClipViewModel(app, detachedPath, detachedOwner)
+                    try {
+                        val loaded = withTimeout(30_000) { detachedController.state.first { !it.running } }
+                        check(loaded.candidates.single() == candidate && loaded.analysisId.isNotBlank())
+                        detachedController.separateOutputs(null, listOf(candidate), false, false, detachedOptions.style,
+                            detachedOptions.placement, false, "", false, optionsOverride = detachedOptions)
+                        val finished = withTimeout(60_000) { detachedController.state.first { !it.running } }
+                        check(finished.error == null && finished.batch == null) { finished.error.orEmpty() }
+                        val detachedOutput = app.api.open(finished.outputs.single().project)
+                        try {
+                            val cut = detachedOutput.clips.single { it.kind == ClipKind.Video }
+                            check(kotlin.math.abs(cut.sourceStart - .5) < .04 && kotlin.math.abs(cut.duration - 1.0) < .04)
+                        } finally { app.api.close(finished.outputs.single().project, save = false) }
+                        check(withContext(Dispatchers.IO) {
+                            AutoClipReviewStore.forAnalysis(app.filesDir, loaded.analysisId).load().outputs.size == 1
+                        })
+                        Log.i(TAG, "smoke: P0 review and native separate output survive original timeline deletion and close")
+                    } finally {
+                        if (!detachedController.state.value.running) detachedController.releaseQueueController()
+                        app.analysis.finish(detachedOwner)
+                    }
                     // Real native multi-slot layout and a manually synced second angle.
                     // Keep the original batch receipt isolated for the queue re-export test.
                     val cameraFile = File(app.cacheDir, "smoke-second-angle-${System.nanoTime()}.mp4")

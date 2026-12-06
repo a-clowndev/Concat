@@ -132,6 +132,41 @@ fun main() {
         doc.writeText("corrected edit")
         check(!output.matchesPublishedRevision(projectRevision(project)))
         check(!output.copy(publishedRevision = "").matchesPublishedRevision(revision))
+        // A legacy file migrates to its stable analysis record without dropping the review.
+        val origin = dir.resolve("origin").apply { mkdirs() }
+        val video = origin.resolve("video.mp4").apply { writeText("original source bytes") }
+        val identity = SourceAssetIdentity.read(video)
+        val copy = dir.resolve("relinked.mp4").apply { writeBytes(video.readBytes()) }
+        check(SourceAssetIdentity.read(copy) == identity)
+        copy.writeText("wrong source content")
+        check(SourceAssetIdentity.read(copy) != identity)
+        val legacy = AutoClipReviewStore.forProject(dir, origin.absolutePath)
+        val aliasFile = java.io.File(dir.resolve("auto-clip-reviews"),
+            java.security.MessageDigest.getInstance("SHA-256").digest(origin.absolutePath.toByteArray())
+                .joinToString("") { "%02x".format(it.toInt() and 255) } + ".properties")
+        AutoClipReviewStore(aliasFile).save(enhanced)
+        val migrated = legacy.load()
+        check(migrated.analysisId.isNotBlank() && migrated.originProject == origin.absolutePath)
+        check(migrated.assetFile() == video)
+        legacy.save(migrated.copy(sourceIdentity = identity))
+        val independent = AutoClipReviewStore.forAnalysis(dir, migrated.analysisId)
+        check(independent.load().sourceIdentity == identity)
+        check(java.io.File(aliasFile.parentFile, aliasFile.name + ".legacy").isFile)
+        check(runCatching { independent.load().relink(copy) }.isFailure)
+        copy.writeBytes(video.readBytes())
+        val relocated = independent.load().relink(copy)
+        check(relocated.assetFile() == copy && relocated.sourceIdentity == identity)
+        independent.save(relocated)
+        check(legacy.load().assetFile() == copy)
+        check(independent.load().candidates == enhanced.candidates)
+        check(independent.load().analysisId == legacy.load().analysisId)
+        legacy.save(AutoClipState())
+        check(legacy.load().source == null && independent.load().candidates == enhanced.candidates)
+        check(independent.load().appendable(listOf(first, second), setOf("clip0")) == listOf(second))
+        check(independent.load().candidates.size == 2)
+        check(runCatching { AutoClipReviewStore.forAnalysis(dir, "../outside") }.isFailure)
+        // No output receipt is needed for these migration checks.
+        dir.resolve("ai-clip-results").deleteRecursively()
         val archived = AutoClipReviewStore.forProject(dir, "/source/project")
         archived.save(enhanced.copy(outputs = listOf(output)))
         check(archived.load().outputs.single() == output)
@@ -146,5 +181,5 @@ fun main() {
         store.save(AutoClipState())
         check(store.load() == AutoClipState() && !file.exists())
     } finally { dir.deleteRecursively() }
-    println("Auto Clip review: 43 checks passed (trim, preview, identity, append recovery, undo/redo and disk)")
+    println("Auto Clip review: trim, preview, identity, append recovery, undo/redo, analysis migration, detached review, source fingerprint and disk checks passed")
 }

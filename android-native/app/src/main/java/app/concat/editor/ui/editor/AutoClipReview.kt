@@ -6,6 +6,8 @@ import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.Properties
+import java.util.UUID
+import java.security.MessageDigest
 import kotlin.math.abs
 import kotlin.math.ceil
 
@@ -165,6 +167,29 @@ internal data class AutomaticPipeline(val target: Double, val count: Int, val op
     init { require(target in 10.0..90.0 && count in 1..6) }
 }
 
+/** Content identity is independent from the source timeline and file name. */
+internal data class SourceAssetIdentity(val bytes: Long, val sha256: String) {
+    init { require(bytes > 0 && sha256.matches(Regex("[a-f0-9]{64}"))) }
+    companion object {
+        fun read(file: File): SourceAssetIdentity {
+            require(file.isFile && file.canRead()) { "Source file is unavailable. Relink the original video." }
+            val size = file.length()
+            val modified = file.lastModified()
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().buffered().use { input ->
+                val buffer = ByteArray(128 * 1024)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    digest.update(buffer, 0, n)
+                }
+            }
+            require(size == file.length() && modified == file.lastModified()) { "Source changed while reading." }
+            return SourceAssetIdentity(size, digest.digest().joinToString("") { "%02x".format(it.toInt() and 255) })
+        }
+    }
+}
+
 internal data class AutoClipState(
     val source: AutoClipSource? = null,
     val running: Boolean = false,
@@ -193,7 +218,23 @@ internal data class AutoClipState(
     val selected: Set<MomentId>? = null,
     val drafts: Map<MomentId, MomentDraft> = emptyMap(),
     val quotaPaused: Boolean = false,
+    val analysisId: String = "",
+    val originProject: String = "",
+    val sourceAssetPath: String = "",
+    val sourceIdentity: SourceAssetIdentity? = null,
 ) {
+    fun assetFile(project: String = originProject): File? = source?.let {
+        File(sourceAssetPath.ifBlank { it.path }).let { file ->
+            if (file.isAbsolute) file else File(project, file.path)
+        }
+    }
+    fun relink(file: File): AutoClipState {
+        requireNotNull(source) { "No saved analysis." }
+        val expected = requireNotNull(sourceIdentity) { "This legacy review has no verified source fingerprint. Restore its original file first." }
+        require(SourceAssetIdentity.read(file) == expected) { "Selected file does not match the original video." }
+        return copy(sourceAssetPath = file.absolutePath)
+    }
+    fun appendable(chosen: List<MomentCandidate>, existing: Set<String>) = chosen.filterNot { added(it, existing) }
     fun added(moment: MomentCandidate, existing: Set<String>) = receipts[moment.id]?.let { it in existing } == true
 }
 
@@ -265,9 +306,64 @@ internal class ClipOutputHistory(private val directory: File) {
         .sortedByDescending { it.lastModified() }.mapNotNull { runCatching { read(it) }.getOrNull() }
 }
 
-internal class AutoClipReviewStore(private val file: File, private val history: ClipOutputHistory? = null) {
+internal class AutoClipReviewStore(
+    private val file: File, private val history: ClipOutputHistory? = null,
+    private val anchorProject: String? = null,
+) {
+    private fun analysisStore(id: String): AutoClipReviewStore =
+        forAnalysis(requireNotNull(file.parentFile?.parentFile), id)
+
+    private fun stable(state: AutoClipState): AutoClipState {
+        if (state.source == null || anchorProject == null) return state
+        // Version-one reviews had no ID. Derive it once from their immutable origin.
+        val id = state.analysisId.ifBlank {
+            UUID.nameUUIDFromBytes((anchorProject + "\u0000" + state.resumeToken + "\u0000" +
+                state.source.toString()).toByteArray(Charsets.UTF_8)).toString()
+        }
+        return state.copy(analysisId = id, originProject = state.originProject.ifBlank { anchorProject },
+            sourceAssetPath = state.sourceAssetPath.ifBlank { requireNotNull(state.assetFile(anchorProject)).absolutePath })
+    }
+
+    private fun saveAlias(id: String) {
+        val properties = Properties().apply { setProperty("version", "alias-1"); setProperty("analysisId", id) }
+        val parent = requireNotNull(file.parentFile)
+        check(parent.isDirectory || parent.mkdirs())
+        val temp = File.createTempFile("review-alias-", ".tmp", parent)
+        try {
+            FileOutputStream(temp).use { properties.store(it, null); it.fd.sync() }
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally { temp.delete() }
+    }
     fun save(state: AutoClipState) {
         val source = state.source
+        if (anchorProject != null) {
+            // Archive the previous legacy review before replacing the project pointer.
+            val previous = if (file.isFile) load() else AutoClipState()
+            if (previous.source != null && previous.analysisId.isNotBlank()) {
+                val archive = analysisStore(previous.analysisId)
+                if (!archive.file.isFile) archive.save(previous)
+                // Preserve the original v1 file, not merely the converted fields.
+                val header = Properties().apply { file.inputStream().use(::load) }
+                if (header.getProperty("version") == "1") {
+                    val backup = File(file.parentFile, file.name + ".legacy")
+                    if (!backup.isFile) {
+                        val temp = File.createTempFile("legacy-", ".tmp", file.parentFile)
+                        try {
+                            file.inputStream().use { input -> FileOutputStream(temp).use { out -> input.copyTo(out); out.fd.sync() } }
+                            Files.move(temp.toPath(), backup.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                        } finally { temp.delete() }
+                    }
+                }
+            }
+            if (source == null) {
+                if (file.exists() && !file.delete()) error("Could not clear current review pointer.")
+            } else {
+                val durable = stable(state)
+                analysisStore(durable.analysisId).save(durable)
+                saveAlias(durable.analysisId)
+            }
+            return
+        }
         // Migrate old receipts before clearing/replacing the only legacy snapshot.
         if (history != null && state.outputs.isEmpty() && file.isFile)
             history.record(runCatching { load().outputs }.getOrDefault(emptyList()))
@@ -280,6 +376,11 @@ internal class AutoClipReviewStore(private val file: File, private val history: 
         fun put(key: String, value: Any) { p.setProperty(key, value.toString()) }
         fun id(key: String, value: MomentId) { put("$key.start", value.start); put("$key.end", value.end) }
         put("version", 1)
+        put("analysisId", state.analysisId); put("originProject", state.originProject)
+        put("sourceAssetPath", state.sourceAssetPath)
+        state.sourceIdentity?.let {
+            put("sourceIdentity.bytes", it.bytes); put("sourceIdentity.sha256", it.sha256)
+        }
         put("source.timeline", source.timeline); put("source.clip", source.clip)
         put("source.media", source.media); put("source.track", source.track)
         put("source.offset", source.offset); put("source.length", source.length)
@@ -369,6 +470,13 @@ internal class AutoClipReviewStore(private val file: File, private val history: 
         fun d(key: String) = s(key).toDouble().also { require(it.isFinite()) }
         fun n(key: String, max: Int) = s(key).toInt().also { require(it in 0..max) }
         fun id(key: String) = MomentId(d("$key.start"), d("$key.end"))
+        if (s("version") == "alias-1") {
+            require(file.parentFile?.name == "auto-clip-reviews") { "Invalid analysis pointer." }
+            val id = s("analysisId")
+            val session = analysisStore(id).load()
+            require(session.source != null && session.analysisId == id) { "Saved analysis is unavailable." }
+            return session
+        }
         require(s("version") == "1") { "Unsupported Auto Clip review version." }
         val source = AutoClipSource(s("source.timeline"), s("source.clip"), s("source.media"), s("source.track"),
             d("source.offset"), d("source.length"), s("source.path"), d("source.total"))
@@ -442,7 +550,7 @@ internal class AutoClipReviewStore(private val file: File, private val history: 
                 if (p.getProperty("draft.$i.render.exists") == "true") readBatchOptions(p, "draft.$i.render") else null,
                 p.getProperty("draft.$i.editChoice", "none"))
         }.toMap()
-        return AutoClipState(source = source, lines = lines, candidates = candidates, trims = trims,
+        return stable(AutoClipState(source = source, lines = lines, candidates = candidates, trims = trims,
             receipts = receipts, pending = pending, target = target, limit = limit,
             transcriptProvider = p.getProperty("transcriptProvider", "Local speech"),
             momentProvider = p.getProperty("momentProvider", "Local"),
@@ -452,16 +560,31 @@ internal class AutoClipReviewStore(private val file: File, private val history: 
             transcriptPlanJson = p.getProperty("transcriptPlan", "").take(256000),
             momentPlanJson = p.getProperty("momentPlan", "").take(256000),
             jobOptions = if (p.getProperty("jobOptions.exists") == "true") readBatchOptions(p, "jobOptions") else null,
-            selected = selected, drafts = drafts)
+            selected = selected, drafts = drafts,
+            analysisId = p.getProperty("analysisId", ""), originProject = p.getProperty("originProject", ""),
+            sourceAssetPath = p.getProperty("sourceAssetPath", ""),
+            sourceIdentity = p.getProperty("sourceIdentity.sha256")?.let {
+                SourceAssetIdentity(s("sourceIdentity.bytes").toLong(), it)
+            }))
     }
 
     companion object {
         private const val MAX_BYTES = 32L * 1024 * 1024
+        fun forAnalysis(filesDir: File, id: String): AutoClipReviewStore {
+            require(runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false)) { "Invalid analysis ID." }
+            return AutoClipReviewStore(File(File(filesDir, "auto-clip-analyses"), "$id.properties"),
+                ClipOutputHistory(File(filesDir, "ai-clip-results")))
+        }
+        fun all(filesDir: File): List<AutoClipReviewStore> =
+            listOf("auto-clip-analyses", "auto-clip-reviews").flatMap { directory ->
+                File(filesDir, directory).listFiles().orEmpty().filter { it.extension == "properties" }
+                    .map { AutoClipReviewStore(it) }
+            }
         fun forProject(filesDir: File, project: String): AutoClipReviewStore {
             val name = java.security.MessageDigest.getInstance("SHA-256")
                 .digest(File(project).absolutePath.toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(it.toInt() and 255) } + ".properties"
-            return AutoClipReviewStore(File(File(filesDir, "auto-clip-reviews"), name), ClipOutputHistory(File(filesDir, "ai-clip-results")))
+            return AutoClipReviewStore(File(File(filesDir, "auto-clip-reviews"), name), ClipOutputHistory(File(filesDir, "ai-clip-results")), File(project).absolutePath)
         }
     }
 }
