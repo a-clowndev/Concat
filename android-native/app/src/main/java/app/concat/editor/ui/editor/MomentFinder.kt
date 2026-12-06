@@ -39,7 +39,11 @@ internal fun findMoments(lines: List<SpeechLine>, duration: Double, target: Doub
             if (valid[j].text.trimEnd().endsWith('?')) questions++
             if (span < target * 0.6) continue
             val score = (words / span * 14 + hooks * 7 + questions * 5 + (if (opening) 14 else 0) - abs(span - target) / target * 10).toInt()
-            ranked += MomentCandidate(valid[i].start, end, valid.subList(i, j + 1).joinToString(" ") { it.text }, score)
+            val text = valid.subList(i, j + 1).joinToString(" ") { it.text }
+            val title = text.trim().split(Regex("\\s+"), limit = 9).take(8).joinToString(" ")
+            val reason = "$hooks hook cues · $questions questions · " +
+                "${(words / span * 60).toInt()} words/min · ${span.toInt()}s"
+            ranked += MomentCandidate(valid[i].start, end, text, score, title, reason)
         }
     }
     val chosen = mutableListOf<MomentCandidate>()

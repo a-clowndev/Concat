@@ -29,8 +29,10 @@ import app.concat.editor.engine.PreviewBridge
 import app.concat.editor.export.ExportChoice
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -83,7 +85,10 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     /** The surface waiting for the preview, when it came first. */
     private var pending: Triple<Surface, Int, Int>? = null
     private val edits = Mutex()
-    private val seeks = Channel<Double>(Channel.CONFLATED)
+    private val seekGeneration = AtomicLong()
+    private val seeks = Channel<Pair<Long, Double>>(Channel.CONFLATED)
+    private val transport = Mutex()
+    private var momentPreview: Job? = null
     @Volatile private var scrubbedAt = 0L
     private var closed = false
 
@@ -148,7 +153,9 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
         }
         // Scrubs, the latest one only: a drag sends far more than a frame can show.
         viewModelScope.launch(Dispatchers.IO) {
-            for (seconds in seeks) preview?.seek(seconds)
+            for ((generation, seconds) in seeks) transport.withLock {
+                if (generation == seekGeneration.get()) preview?.seek(seconds)
+            }
         }
         // The playhead, from the engine's clock while it plays.
         viewModelScope.launch {
@@ -181,29 +188,86 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     // -- transport --
 
     fun togglePlay() {
+        momentPreview?.cancel()
         val shown = preview ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            if (shown.isPlaying()) shown.pause() else shown.play()
-            _ui.update { it.copy(playing = shown.isPlaying()) }
+            transport.withLock {
+                if (shown.isPlaying()) shown.pause() else shown.play()
+                _ui.update { it.copy(playing = shown.isPlaying()) }
+            }
         }
     }
 
     fun pause() {
+        momentPreview?.cancel()
         val shown = preview ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            shown.pause()
-            _ui.update { it.copy(playing = false) }
+            transport.withLock {
+                shown.pause()
+                _ui.update { it.copy(playing = false) }
+            }
         }
+    }
+
+    /** Play a review window in the existing native preview, then stop at its last frame. */
+    internal fun playMomentPreview(start: Double, lastFrame: Double) {
+        val shown = preview ?: return
+        val view = _ui.value.view ?: return
+        if (!start.isFinite() || !lastFrame.isFinite() || start < 0 || lastFrame < start ||
+            lastFrame > view.duration || view.fps <= 0) return
+        momentPreview?.cancel()
+        // Invalidate any old scrub queued before this explicit range preview.
+        seekGeneration.incrementAndGet()
+        momentPreview = viewModelScope.launch {
+            try {
+                // Seek and start as one transport operation, rather than
+                // racing the ordinary asynchronous scrub with a play toggle.
+                withContext(Dispatchers.IO) {
+                    transport.withLock {
+                        shown.pause()
+                        shown.seek(start)
+                        shown.play()
+                    }
+                }
+                _ui.update { it.copy(position = start, playing = true) }
+                val stopAt = (lastFrame + 1.0 / view.fps).coerceAtMost(view.duration)
+                val deadline = SystemClock.uptimeMillis() + ((stopAt - start) * 1000).toLong() + 15_000
+                while (true) {
+                    delay(33)
+                    val (at, playing) = withContext(Dispatchers.IO) { shown.position() to shown.isPlaying() }
+                    if (!playing || at >= stopAt) break
+                    check(SystemClock.uptimeMillis() < deadline) { "Preview did not advance." }
+                }
+                withContext(Dispatchers.IO) {
+                    transport.withLock {
+                        shown.pause()
+                        shown.seek(lastFrame)
+                    }
+                }
+                _ui.update { it.copy(position = lastFrame, playing = false) }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Log.w(TAG, "Moment preview failed", error)
+                pause()
+                say("Moment preview failed.")
+            }
+        }
+    }
+
+    internal fun stopMomentPreview() {
+        if (momentPreview?.isActive == true) pause()
     }
 
     /** Moves the playhead to [seconds] at once, the frame as soon as the engine can. */
     fun scrubTo(seconds: Double) {
+        momentPreview?.cancel()
         val duration = _ui.value.view?.duration ?: 0.0
         val at = seconds.coerceIn(0.0, duration)
         scrubbedAt = SystemClock.uptimeMillis()
         if (_ui.value.playing) pause()
         _ui.update { it.copy(position = at) }
-        seeks.trySend(at)
+        seeks.trySend(seekGeneration.incrementAndGet() to at)
     }
 
     fun select(clipId: String?) = _ui.update { it.copy(selected = clipId) }
@@ -771,6 +835,7 @@ class EditorViewModel(application: Application, val path: String) : AndroidViewM
     fun close(done: () -> Unit) {
         if (closed) return done()
         closed = true
+        momentPreview?.cancel()
         val shown = preview
         preview = null
         viewModelScope.launch {

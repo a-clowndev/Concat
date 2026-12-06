@@ -29,11 +29,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -241,7 +243,11 @@ fun ToolPanel(
             if (scroll) body.verticalScroll(rememberScrollState()) else body,
             verticalArrangement = Arrangement.spacedBy(Spacing.md),
         ) {
-            content()
+            // A background modifier does not supply Material's content color.
+            // Plain text inside a dark panel must inherit readable foreground ink.
+            CompositionLocalProvider(LocalContentColor provides ConcatColors.fg) {
+                content()
+            }
             Spacer(Modifier.height(Spacing.sm))
         }
     }

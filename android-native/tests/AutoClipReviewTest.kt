@@ -1,0 +1,51 @@
+package app.concat.editor.ui.editor
+
+import java.nio.file.Files
+
+fun main() {
+    val source = AutoClipSource("timeline", "original", "media", "track", 5.0, 90.0, "video.mp4", 100.0)
+    val first = MomentCandidate(1.0, 21.0, "Kenapa? Ini jawaban.", 99, "Kenapa?", "1 hook cue")
+    val second = MomentCandidate(40.0, 61.0, "Next moment", 60)
+    val trim = MomentTrim(3.0, 15.0)
+    val plan = planMomentAppend(source, 30.0, 100.0, listOf(second, first), mapOf(first.id to trim))
+    check(plan == listOf(PlannedMoment(first.id, 8.0, 12.0, 100.0), PlannedMoment(second.id, 45.0, 21.0, 112.0)))
+    check(first.id == first.copy(score = 60, title = "reranked").id)
+    check(runCatching { first.withTrim(MomentTrim(0.0, 15.0)) }.isFailure)
+    check(runCatching { planMomentAppend(source, 30.0, 100.0, listOf(first, first), emptyMap()) }.isFailure)
+    check(runCatching { planMomentAppend(source, 30.0, 100.0, listOf(first), mapOf(first.id to MomentTrim(3.0, 3.001))) }.isFailure)
+    val preview = momentPreviewRange(source, first, trim, 30.0, 10.0)
+    check(kotlin.math.abs(preview.first - 13.0) < 1e-6 && kotlin.math.abs(preview.second - (25 - 1.0/30)) < 1e-6)
+    // Original, unrelated-media and old matching-source clips do not count.
+    val original = ReviewClip("original", "media", "track", 5.0, 90.0, 10.0)
+    val unrelated = ReviewClip("other", "else", "track", 8.0, 12.0, 100.0)
+    val actual = plan.mapIndexed { i, p ->
+        ReviewClip("clip$i", "media", "track", p.sourceStart, p.duration, p.timelineStart)
+    }
+    check(recoverMomentAppend(source, plan, listOf(original, unrelated)) == AppendRecovery.NotApplied)
+    check(recoverMomentAppend(source, plan, listOf(original) + actual.take(1)) == AppendRecovery.Ambiguous)
+    check(recoverMomentAppend(source, plan, listOf(original) + actual + actual.first().copy(id = "duplicate")) == AppendRecovery.Ambiguous)
+    val recovered = recoverMomentAppend(source, plan, listOf(original, unrelated) + actual) as AppendRecovery.Applied
+    check(recovered.receipts == mapOf(first.id to "clip0", second.id to "clip1"))
+    val state = AutoClipState(source, lines = listOf(SpeechLine(0.0, 2.0, "Bahasa Indonesia — café")),
+        candidates = listOf(first, second), trims = mapOf(first.id to trim),
+        receipts = recovered.receipts, pending = plan, target = 90.0, limit = 6)
+    check(state.added(first, setOf("clip0", "clip1")))
+    check(!state.added(first, setOf("clip1"))) // native Undo/deletion
+    check(state.added(first.copy(score = 60), setOf("clip0"))) // redo/rerank
+    val dir = Files.createTempDirectory("auto-clip-review").toFile()
+    try {
+        val file = dir.resolve("review.properties")
+        val store = AutoClipReviewStore(file)
+        check(store.load() == AutoClipState())
+        store.save(state.copy(running = true, stage = "Adding moments", error = "transient"))
+        check(store.load() == state) // no ghost in-progress job after restart
+        store.save(state.copy(pending = emptyList(), trims = emptyMap()))
+        check(store.load() == state.copy(pending = emptyList(), trims = emptyMap()))
+        check(dir.listFiles()!!.map { it.name } == listOf("review.properties"))
+        file.writeText("version=999")
+        check(runCatching { store.load() }.isFailure)
+        store.save(AutoClipState())
+        check(store.load() == AutoClipState() && !file.exists())
+    } finally { dir.deleteRecursively() }
+    println("Auto Clip review: 19 checks passed (trim, preview, identity, append recovery, undo/redo and disk)")
+}

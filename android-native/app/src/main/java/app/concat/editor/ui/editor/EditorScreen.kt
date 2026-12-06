@@ -137,7 +137,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
         factory = viewModelFactory { initializer { CaptionsViewModel(application, path) } },
     )
     val autoClip: AutoClipViewModel = viewModel(
-        key = "$path#$session#auto-clip",
+        key = "$path#auto-clip",
         factory = viewModelFactory { initializer { AutoClipViewModel(application, path) } },
     )
     val speech: SpeechViewModel = viewModel(
@@ -179,15 +179,19 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE -> model.pause()
-                Lifecycle.Event.ON_STOP -> model.save()
+                Lifecycle.Event.ON_STOP -> { model.save(); autoClip.persistReview() }
                 else -> Unit
             }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
+    fun autoClipApplying() = autoClip.state.value.let {
+        it.running && it.stage in setOf("Adding moments", "Recovering last append")
+    }
     BackHandler {
         when {
+            autoClipApplying() -> Unit
             inlineEdit != null -> inlineEdit = null
             fullscreen -> fullscreen = false
             panel != null -> panel = null
@@ -253,7 +257,7 @@ fun EditorScreen(path: String, session: Int, onClosed: () -> Unit, startTool: St
                 name = view?.name ?: "",
                 resolution = view?.let { resolutionLabel(it) } ?: "",
                 canExport = view != null && view.clips.isNotEmpty(),
-                onClose = { model.close(onClosed) },
+                onClose = { if (!autoClipApplying()) model.close(onClosed) },
                 onRename = { renaming = true },
                 onExport = { exporting = true },
             )

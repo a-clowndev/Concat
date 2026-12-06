@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+package app.concat.editor.ui.editor
+
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Properties
+import kotlin.math.abs
+import kotlin.math.ceil
+
+internal data class AutoClipSource(
+    val timeline: String, val clip: String, val media: String, val track: String,
+    val offset: Double, val length: Double, val path: String, val total: Double,
+) {
+    init {
+        require(listOf(timeline, clip, media, track, path).all { it.isNotBlank() })
+        require(offset.isFinite() && length.isFinite() && total.isFinite() &&
+            offset >= 0 && length > 0 && offset + length <= total + 0.001)
+    }
+    companion object
+}
+
+/** Identity is the original source window, not its mutable score or draft trim. */
+internal data class MomentId(val start: Double, val end: Double) {
+    init { require(start.isFinite() && end.isFinite() && start >= 0 && end > start) }
+}
+internal val MomentCandidate.id get() = MomentId(start, end)
+
+internal data class MomentTrim(val start: Double, val end: Double) {
+    init { require(start.isFinite() && end.isFinite() && start >= 0 && end >= start) }
+    fun inside(id: MomentId) = start >= id.start && end <= id.end && end > start
+}
+internal fun MomentCandidate.withTrim(trim: MomentTrim?): MomentCandidate {
+    if (trim == null) return this
+    require(trim.inside(id)) { "Trim must stay inside the moment." }
+    return copy(start = trim.start, end = trim.end)
+}
+
+/** The write-ahead plan uses real, frame-aligned source and timeline ranges. */
+internal data class PlannedMoment(
+    val id: MomentId, val sourceStart: Double, val duration: Double, val timelineStart: Double,
+) {
+    init {
+        require(sourceStart.isFinite() && duration.isFinite() && timelineStart.isFinite() &&
+            sourceStart >= 0 && duration > 0 && timelineStart >= 0)
+    }
+}
+internal data class ReviewClip(
+    val id: String, val media: String, val track: String,
+    val sourceStart: Double, val duration: Double, val timelineStart: Double,
+)
+
+internal fun planMomentAppend(
+    source: AutoClipSource, fps: Double, timelineEnd: Double,
+    chosen: List<MomentCandidate>, trims: Map<MomentId, MomentTrim>,
+): List<PlannedMoment> {
+    require(timelineEnd.isFinite() && timelineEnd >= 0 && fps.isFinite() && fps > 0)
+    require(chosen.map { it.id }.distinct().size == chosen.size)
+    val ordered = chosen.sortedBy { it.start }
+    val ranges = momentSourceRanges(source.offset, source.length, source.total, fps,
+        ordered.map { it.withTrim(trims[it.id]) })
+    var at = ceil(timelineEnd * fps - 1e-7) / fps
+    return ordered.zip(ranges).map { (moment, range) ->
+        PlannedMoment(moment.id, range.first, range.second, at).also { at += range.second }
+    }
+}
+
+/** The last visible frame is strictly before the exclusive end of the trim. */
+internal fun momentPreviewRange(
+    source: AutoClipSource, moment: MomentCandidate, trim: MomentTrim?, fps: Double, clipStart: Double,
+): Pair<Double, Double> {
+    require(clipStart.isFinite() && clipStart >= 0)
+    val (from, length) = momentSourceRanges(source.offset, source.length, source.total, fps,
+        listOf(moment.withTrim(trim))).single()
+    val start = clipStart + from - source.offset
+    return start to (start + length - 1.0 / fps).coerceAtLeast(start)
+}
+
+internal sealed interface AppendRecovery {
+    data object NotApplied : AppendRecovery
+    data class Applied(val receipts: Map<MomentId, String>) : AppendRecovery
+    data object Ambiguous : AppendRecovery
+}
+
+/** The native command is atomic. A partial or ambiguous match must never be retried blindly. */
+internal fun recoverMomentAppend(source: AutoClipSource, pending: List<PlannedMoment>, clips: List<ReviewClip>): AppendRecovery {
+    require(pending.isNotEmpty())
+    fun same(a: Double, b: Double) = abs(a - b) <= 0.001
+    val matches = pending.map { p ->
+        clips.filter { c -> c.id != source.clip && c.media == source.media && c.track == source.track &&
+            same(c.sourceStart, p.sourceStart) && same(c.duration, p.duration) && same(c.timelineStart, p.timelineStart) }
+    }
+    if (matches.all { it.isEmpty() }) return AppendRecovery.NotApplied
+    if (matches.any { it.size != 1 } || matches.map { it.single().id }.distinct().size != pending.size)
+        return AppendRecovery.Ambiguous
+    return AppendRecovery.Applied(pending.zip(matches).associate { (p, c) -> p.id to c.single().id })
+}
+
+internal data class AutoClipState(
+    val source: AutoClipSource? = null,
+    val running: Boolean = false,
+    val stage: String = "",
+    val progress: Float = 0f,
+    val lines: List<SpeechLine> = emptyList(),
+    val candidates: List<MomentCandidate> = emptyList(),
+    val trims: Map<MomentId, MomentTrim> = emptyMap(),
+    // Keep receipts even after undo: redo restores the native clip ID.
+    val receipts: Map<MomentId, String> = emptyMap(),
+    val pending: List<PlannedMoment> = emptyList(),
+    val target: Double = 30.0,
+    val limit: Int = 3,
+    val error: String? = null,
+) {
+    fun added(moment: MomentCandidate, existing: Set<String>) = receipts[moment.id]?.let { it in existing } == true
+}
+
+/**
+ * Private, versioned snapshot, not part of the portable project document.
+ * Atomic replacement and fsync avoid a half-written review after interruption.
+ * Only completed transcription/rank results and append plans are durable.
+ */
+internal class AutoClipReviewStore(private val file: File) {
+    fun save(state: AutoClipState) {
+        val source = state.source
+        if (source == null) {
+            if (file.exists() && !file.delete()) error("Could not clear saved Auto Clip review.")
+            return
+        }
+        val p = Properties()
+        fun put(key: String, value: Any) { p.setProperty(key, value.toString()) }
+        fun id(key: String, value: MomentId) { put("$key.start", value.start); put("$key.end", value.end) }
+        put("version", 1)
+        put("source.timeline", source.timeline); put("source.clip", source.clip)
+        put("source.media", source.media); put("source.track", source.track)
+        put("source.offset", source.offset); put("source.length", source.length)
+        put("source.path", source.path); put("source.total", source.total)
+        put("target", state.target); put("limit", state.limit)
+        put("lines", state.lines.size)
+        state.lines.forEachIndexed { i, line ->
+            put("line.$i.start", line.start); put("line.$i.end", line.end); put("line.$i.text", line.text)
+        }
+        put("candidates", state.candidates.size)
+        state.candidates.forEachIndexed { i, m ->
+            id("candidate.$i", m.id); put("candidate.$i.text", m.text); put("candidate.$i.score", m.score)
+            put("candidate.$i.title", m.title); put("candidate.$i.reason", m.reason)
+        }
+        put("trims", state.trims.size)
+        state.trims.entries.forEachIndexed { i, (key, trim) ->
+            id("trim.$i", key); put("trim.$i.from", trim.start); put("trim.$i.to", trim.end)
+        }
+        put("receipts", state.receipts.size)
+        state.receipts.entries.forEachIndexed { i, (key, clip) ->
+            id("receipt.$i", key); put("receipt.$i.clip", clip)
+        }
+        put("pending", state.pending.size)
+        state.pending.forEachIndexed { i, m ->
+            id("pending.$i", m.id); put("pending.$i.source", m.sourceStart)
+            put("pending.$i.duration", m.duration); put("pending.$i.timeline", m.timelineStart)
+        }
+        val parent = requireNotNull(file.parentFile)
+        check(parent.isDirectory || parent.mkdirs()) { "Could not create review storage." }
+        val temp = File.createTempFile("review-", ".tmp", parent)
+        try {
+            FileOutputStream(temp).use { out -> p.store(out, null); out.fd.sync() }
+            require(temp.length() <= MAX_BYTES) { "Auto Clip review is too large to save." }
+            Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally { temp.delete() }
+    }
+
+    fun load(): AutoClipState {
+        if (!file.exists()) return AutoClipState()
+        require(file.length() in 1..MAX_BYTES) { "Invalid Auto Clip review size." }
+        val p = Properties().apply { file.inputStream().use(::load) }
+        fun s(key: String) = requireNotNull(p.getProperty(key)) { "Missing review field: $key" }
+        fun d(key: String) = s(key).toDouble().also { require(it.isFinite()) }
+        fun n(key: String, max: Int) = s(key).toInt().also { require(it in 0..max) }
+        fun id(key: String) = MomentId(d("$key.start"), d("$key.end"))
+        require(s("version") == "1") { "Unsupported Auto Clip review version." }
+        val source = AutoClipSource(s("source.timeline"), s("source.clip"), s("source.media"), s("source.track"),
+            d("source.offset"), d("source.length"), s("source.path"), d("source.total"))
+        val target = d("target").also { require(it in 10.0..90.0) }
+        val limit = n("limit", 6).also { require(it >= 1) }
+        val lines = List(n("lines", 100_000)) { i ->
+            SpeechLine(d("line.$i.start"), d("line.$i.end"), s("line.$i.text")).also {
+                require(it.start >= 0 && it.end >= it.start && it.end <= source.length + 0.001)
+            }
+        }
+        val candidates = List(n("candidates", 6)) { i ->
+            val key = id("candidate.$i")
+            require(key.end <= source.length + 0.001)
+            MomentCandidate(key.start, key.end, s("candidate.$i.text"), n("candidate.$i.score", 99),
+                s("candidate.$i.title"), s("candidate.$i.reason"))
+        }
+        require(candidates.map { it.id }.distinct().size == candidates.size)
+        val trims = List(n("trims", 6)) { i ->
+            val key = id("trim.$i")
+            val trim = MomentTrim(d("trim.$i.from"), d("trim.$i.to"))
+            require(key in candidates.map { it.id } && trim.inside(key))
+            key to trim
+        }.toMap()
+        val receipts = List(n("receipts", 10_000)) { i ->
+            id("receipt.$i") to s("receipt.$i.clip").also { require(it.isNotBlank()) }
+        }.toMap()
+        val pending = List(n("pending", 6)) { i ->
+            PlannedMoment(id("pending.$i"), d("pending.$i.source"), d("pending.$i.duration"), d("pending.$i.timeline"))
+        }
+        require(pending.all { it.id in candidates.map { c -> c.id } })
+        return AutoClipState(source = source, lines = lines, candidates = candidates, trims = trims,
+            receipts = receipts, pending = pending, target = target, limit = limit)
+    }
+
+    companion object { private const val MAX_BYTES = 32L * 1024 * 1024 }
+}

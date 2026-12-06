@@ -9,11 +9,13 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -214,6 +216,11 @@ fun ConcatTheme(content: @Composable () -> Unit) {
         ),
         typography = typography,
         shapes = shapes,
-        content = content,
+        // Bare Text in custom, background-painted dark containers otherwise
+        // inherits Material's default (black). Real Material surfaces and
+        // buttons still supply their own on-surface/on-primary ink.
+        content = {
+            CompositionLocalProvider(LocalContentColor provides ConcatColors.fg, content = content)
+        },
     )
 }
