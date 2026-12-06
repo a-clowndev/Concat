@@ -72,6 +72,15 @@ object Smoke {
                     .put("ranges", JSONArray().put(JSONArray().put(0.5).put(1.0))))
                 val cut = output.clips.first { it.kind == ClipKind.Video }
                 check(kotlin.math.abs(cut.sourceStart - 0.5) < 0.001 && kotlin.math.abs(cut.duration - 1.0) < 0.001)
+                // Native muted, bounded B-roll on its own lane.
+                val overlayLane = app.api.apply(target, Commands.addTrack(bottom = false))
+                val overlayId = overlayLane.createdId ?: overlayLane.tracks.last().id
+                val overlayView = app.api.apply(target, Commands.addClip(mediaId, overlayId, 0.3, ripple = false))
+                val overlay = overlayView.clip(overlayView.createdId) ?: error("Smoke B-roll clip missing.")
+                output = app.api.apply(target, Commands.batch(listOf(
+                    Commands.updateClip(overlay.id, JSONObject().put("muted", true).put("volume", 0.0)),
+                    Commands.trimClip(overlay.id, "end", 0.3 - overlay.duration, ripple = false))))
+                check(output.clip(overlay.id)?.muted == true && output.duration <= 1.001)
                 // Deliberately supplied test words (not an ASR accuracy claim).
                 val window = captionWindow(listOf(SpeechLine(0.6, 1.4, "Smoke test", listOf(
                     TimedSpeechWord(0.6, 0.9, "Smoke"), TimedSpeechWord(0.95, 1.4, "test")))), 0.5, 1.0)
@@ -85,13 +94,25 @@ object Smoke {
                     Commands.setClipKey(cut.id, "scale", 0.0, 1.0),
                     Commands.setClipKey(cut.id, "scale", 1.0, 1.08))))
                 check(output.clip(cut.id)?.keys?.get("scale")?.size == 2)
+                val withBar = app.api.apply(target, Commands.addShapeClip(0.0,
+                    JSONObject().put("kind", "square").put("width", 0.050625).put("height", 0.009)
+                        .put("fill", "#C6F43C").put("stroke", ""), "Progress", 1.0))
+                val bar = withBar.createdId ?: error("Smoke progress bar missing.")
+                output = app.api.apply(target, Commands.batch(listOf(
+                    Commands.setClipTransform(bar, 1.0, -0.4455, 0.46, 0.0),
+                    Commands.setClipKey(bar, "stretchX", 0.0, 0.1),
+                    Commands.setClipKey(bar, "stretchX", 1.0, 10.0),
+                    Commands.setClipKey(bar, "offsetX", 0.0, -0.4455),
+                    Commands.setClipKey(bar, "offsetX", 1.0, 0.0))))
+                check(output.clip(bar)?.kind == ClipKind.Shape)
                 app.api.save(target)
                 app.api.close(target, save = false)
                 val restored = app.api.open(target)
                 check(restored.clip(cut.id)?.keys?.get("scale")?.size == 2)
                 check(restored.tracks.any { it.captions != null })
+                check(restored.clip(bar)?.kind == ClipKind.Shape && restored.clip(overlay.id)?.muted == true)
                 check(app.api.get(path).clip(sourceClip.id) == original.clip(sourceClip.id)) { "Source changed." }
-                Log.i(TAG, "smoke: add-ons native source decode, separate range, native caption, keyframe and reopen passed")
+                Log.i(TAG, "smoke: add-ons native source decode, separate range, B-roll, captions, progress shape, keyframes and reopen passed")
                 app.exports.start(target, outputName, 1080, 1920, ExportChoice(720, null, ExportQuality.Smaller)).getOrThrow()
                 when (val end = app.exports.state.first { it is ExportState.Done || it is ExportState.Failed }) {
                     is ExportState.Done -> Log.i(TAG, "smoke: export finished: ${end.file} (${end.file.length()} bytes)")

@@ -100,7 +100,27 @@ internal fun recoverMomentAppend(source: AutoClipSource, pending: List<PlannedMo
 internal data class MomentOutput(
     val id: MomentId, val sourceStart: Double, val duration: Double, val project: String,
     val published: String = "",
+    val config: String = "",
 )
+
+internal data class BatchOptions(
+    val export: Boolean, val captions: Boolean, val style: String, val placement: String,
+    val title: Boolean, val watermark: String, val zoom: Boolean, val broll: String = "",
+    val progress: Boolean = false, val emoji: String = "", val fade: Boolean = false,
+) {
+    fun fingerprint(): String = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(listOf(captions, style, placement, title, watermark, zoom, broll, progress, emoji, fade)
+            .joinToString("\u0000").toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it.toInt() and 255) }
+}
+
+internal data class PendingBatch(val ids: List<MomentId>, val options: BatchOptions) {
+    init { require(ids.size in 1..6 && ids.distinct().size == ids.size) }
+}
+
+internal data class AutomaticPipeline(val target: Double, val count: Int) {
+    init { require(target in 10.0..90.0 && count in setOf(1, 3, 6)) }
+}
 
 internal data class AutoClipState(
     val source: AutoClipSource? = null,
@@ -122,6 +142,8 @@ internal data class AutoClipState(
     val language: String = "auto",
     val resumeToken: String = "",
     val outputs: List<MomentOutput> = emptyList(),
+    val batch: PendingBatch? = null,
+    val automatic: AutomaticPipeline? = null,
 ) {
     fun added(moment: MomentCandidate, existing: Set<String>) = receipts[moment.id]?.let { it in existing } == true
 }
@@ -176,7 +198,20 @@ internal class AutoClipReviewStore(private val file: File) {
         state.outputs.forEachIndexed { i, output ->
             val key = "output.$i"
             id(key, output.id); put("$key.source", output.sourceStart); put("$key.duration", output.duration)
-            put("$key.project", output.project); put("$key.published", output.published)
+            put("$key.project", output.project); put("$key.published", output.published); put("$key.config", output.config)
+        }
+        state.batch?.let { batch ->
+            put("batch.ids", batch.ids.size)
+            batch.ids.forEachIndexed { i, moment -> id("batch.id.$i", moment) }
+            val options = batch.options
+            put("batch.export", options.export); put("batch.captions", options.captions)
+            put("batch.style", options.style); put("batch.placement", options.placement)
+            put("batch.title", options.title); put("batch.watermark", options.watermark)
+            put("batch.zoom", options.zoom); put("batch.broll", options.broll)
+            put("batch.progress", options.progress); put("batch.emoji", options.emoji); put("batch.fade", options.fade)
+        }
+        state.automatic?.let { automatic ->
+            put("automatic.target", automatic.target); put("automatic.count", automatic.count)
         }
         put("pending", state.pending.size)
         state.pending.forEachIndexed { i, m ->
@@ -239,16 +274,29 @@ internal class AutoClipReviewStore(private val file: File) {
         require(pending.all { it.id in candidates.map { c -> c.id } })
         val outputs = List(p.getProperty("outputs", "0").toInt().also { require(it in 0..10000) }) { i ->
             val key = "output.$i"
-            MomentOutput(id(key), d("$key.source"), d("$key.duration"), s("$key.project"), s("$key.published")).also {
+            MomentOutput(id(key), d("$key.source"), d("$key.duration"), s("$key.project"), s("$key.published"),
+                p.getProperty("$key.config", "")).also {
                 require(it.duration > 0 && it.sourceStart >= source.offset && it.sourceStart + it.duration <= source.offset + source.length + 0.001)
             }
+        }
+        val batchCount = p.getProperty("batch.ids", "0").toInt().also { require(it in 0..6) }
+        val batch = if (batchCount == 0) null else PendingBatch(List(batchCount) { id("batch.id.$it") },
+            BatchOptions(s("batch.export").toBoolean(), s("batch.captions").toBoolean(), s("batch.style"),
+                s("batch.placement"), s("batch.title").toBoolean(), s("batch.watermark"), s("batch.zoom").toBoolean(),
+                s("batch.broll"), p.getProperty("batch.progress", "false").toBoolean(),
+                p.getProperty("batch.emoji", ""), p.getProperty("batch.fade", "false").toBoolean())).also {
+            require(it.ids.all { candidate -> candidates.any { m -> m.id == candidate } })
+        }
+        val automatic = p.getProperty("automatic.target")?.let {
+            AutomaticPipeline(d("automatic.target"), n("automatic.count", 6))
         }
         return AutoClipState(source = source, lines = lines, candidates = candidates, trims = trims,
             receipts = receipts, pending = pending, target = target, limit = limit,
             transcriptProvider = p.getProperty("transcriptProvider", "Local speech"),
             momentProvider = p.getProperty("momentProvider", "Local"),
             speechModel = p.getProperty("speechModel", ""), language = p.getProperty("language", "auto"),
-            resumeToken = p.getProperty("resumeToken", "").takeIf { it.matches(Regex("[A-Za-z0-9-]{0,80}")) } ?: "", outputs = outputs)
+            resumeToken = p.getProperty("resumeToken", "").takeIf { it.matches(Regex("[A-Za-z0-9-]{0,80}")) } ?: "",
+            outputs = outputs, batch = batch, automatic = automatic)
     }
 
     companion object { private const val MAX_BYTES = 32L * 1024 * 1024 }
