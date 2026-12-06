@@ -38,6 +38,7 @@ internal suspend fun renderAiClipNativePreview(
     val file = File(source)
     require(file.isAbsolute && file.isFile && file.canRead()) { "Native sample needs a local video." }
     require(offset.isFinite() && offset >= 0.0)
+    require(options.nativeTemplate == null) { "Native library layout is previewed in its editable output project." }
     val api = app.api
     check(!api.engine.isFake) { "Native renderer unavailable." }
     check(app.exports.state.value !is ExportState.Running) { "Export is busy." }
@@ -82,6 +83,7 @@ internal suspend fun renderAiClipNativePreview(
                     .put("ranges",JSONArray().put(JSONArray().put(start).put(span))))
                 val clip = view.clips.firstOrNull { it.mediaId == media.id && it.kind == ClipKind.Video }
                     ?: error("No preview video clip.")
+                options.podcast?.let { applyPodcastSplit(api, project, view, listOf(clip), it) }
                 val length = clip.duration
                 val at = minOf(.65,length*.5)
                 if (options.background != "none") {
@@ -113,7 +115,7 @@ internal suspend fun renderAiClipNativePreview(
                 val h = height.toDouble()/format.height
                 val baseScale = if (options.reframe == "fit") 1.0 else (maxOf(w,h)/minOf(w,h)).coerceAtMost(8.0)
                 val zoom = hookZoomAt(at,length,cues,options.zoom,options.hookZoom)
-                edits += Commands.setClipTransform(clip.id,(baseScale*zoom).coerceAtMost(8.0),0.0,0.0,0.0)
+                if (options.podcast == null) edits += Commands.setClipTransform(clip.id,(baseScale*zoom).coerceAtMost(8.0),0.0,0.0,0.0)
                 if (options.fade && length >= 1.0) {
                     val fraction = minOf(.3/length,.25)
                     listOf(0.0 to 0.0,fraction to 1.0,1-fraction to 1.0,1.0 to 0.0).forEach { (t,v) ->
@@ -127,7 +129,7 @@ internal suspend fun renderAiClipNativePreview(
                     Commands.textStyle(options.emoji.take(20),.09,"#FFFFFF"),duration=length).put("offsetY",-.12)
                 if (options.autoEmoji) for (cue in cues) edits += Commands.addTextClip(cue.at,
                     Commands.textStyle(cue.emoji,.085,"#FFFFFF"),duration=cue.end-cue.at).put("offsetY",-.12)
-                api.apply(project,Commands.batch(edits))
+                if (edits.isNotEmpty()) api.apply(project,Commands.batch(edits))
                 if (options.progress) {
                     val shape = JSONObject().put("kind","square").put("width",width.toDouble()/height*.09)
                         .put("height",.009).put("fill","#C6F43C").put("stroke","")

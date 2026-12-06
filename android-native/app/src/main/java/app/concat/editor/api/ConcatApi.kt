@@ -104,7 +104,7 @@ class ConcatApi(val engine: EngineBridge) {
                 .put("fills", JSONArray().apply { fills.forEach { (id, file) -> put(JSONObject().put("mediaId", id).put("file", file)) } }),
         )
         // The reply is the new project's view, which names no folder; recents put it first.
-        return listProjects().firstOrNull()?.path ?: throw ApiException("failed", "the new project is not in recents")
+        return listProjects().firstOrNull { it.name == name }?.path ?: throw ApiException("failed", "the new project is not in recents")
     }
 
     /** `template.save`: an open project packed into a new template. */
@@ -303,8 +303,9 @@ class ConcatApi(val engine: EngineBridge) {
     )
 
     /** The clip pointed at [file], keeping its place, length and look. */
-    suspend fun clipsReplace(path: String, clipId: String, file: String) = view(
-        method("clips.replace").put("path", path).put("clipId", clipId).put("file", file),
+    suspend fun clipsReplace(path: String, clipId: String, file: String, sourceStart: Double? = null) = view(
+        method("clips.replace").put("path", path).put("clipId", clipId).put("file", file)
+            .apply { sourceStart?.let { put("sourceStart", it) } },
     )
 
     /** Starts writing the clip's span backwards; the job's name. `reverse.done` then says where. */

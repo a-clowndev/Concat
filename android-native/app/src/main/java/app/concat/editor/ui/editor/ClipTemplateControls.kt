@@ -38,6 +38,7 @@ internal fun ClipTemplateControls(options: BatchOptions, enabled: Boolean, chang
     var pending by remember { mutableStateOf<SavedClipTemplate?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val builtIns = listOf(
+        SavedClipTemplate("Podcast · two synchronized cameras", 1, defaultClipOptions().copy(podcast = PodcastSplit(), aspect = "portrait", reframe = "fit", zoom = false, hookZoom = false)),
         SavedClipTemplate("Podcast · active speaker", 1, defaultClipOptions().copy(reframe = "dominant", captionLayout = "short", hookZoom = true)),
         SavedClipTemplate("Gaming · full frame + blur", 1, defaultClipOptions().copy(reframe = "fit", background = "blur", captions = false, title = false)),
         SavedClipTemplate("Fancam · follow face", 1, defaultClipOptions().copy(reframe = "face", captions = false, title = false, progress = false, hookZoom = false)),
@@ -96,19 +97,19 @@ internal fun QuickMomentDialog(moment: MomentCandidate, initial: BatchOptions, s
     initialEditChoice: String, trim: MomentTrim?, onClose: () -> Unit,
     onSave: (BatchOptions, Boolean, String) -> Unit, onReset: () -> Unit) {
     var value by remember(moment.id) { mutableStateOf(initial) }
-    var tab by remember { mutableStateOf("hook") }
+    var tab by remember { mutableStateOf(if (initial.nativeTemplate != null) "caption" else "hook") }
     var all by remember { mutableStateOf(false) }
     val from = trim?.start ?: moment.start
     val to = trim?.end ?: moment.end
-    val choices = listOf("none" to "Original") +
-        listOfNotNull(moment.cutMiddle?.takeIf { it.first > from && it.second < to }?.let { "cut" to "Cut middle" },
-            moment.hookReorder?.takeIf { it.first > from && it.second <= to }?.let { "hook" to "Move hook first" })
+    val choices = listOf("none" to "Original") + (
+        if (initial.nativeTemplate != null) emptyList() else listOfNotNull(moment.cutMiddle?.takeIf { it.first > from && it.second < to }?.let { "cut" to "Cut middle" },
+            moment.hookReorder?.takeIf { it.first > from && it.second <= to }?.let { "hook" to "Move hook first" }))
     var editChoice by remember { mutableStateOf(initialEditChoice.takeIf { old -> choices.any { it.first == old } } ?: "none") }
     AlertDialog(onDismissRequest = onClose, title = { Text("Quick Edit · ${moment.title.take(35).ifBlank { "Moment" }}") },
         text = { Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Text("Score ${moment.score} · ${"%.1f".format(moment.end - moment.start)}s", style = ConcatType.label)
             ClipCompositionPreview(value, source, moment.title, moment.text, offset, true)
-            ClipOptionChoices("Editing tools", listOf("hook" to "Hook", "caption" to "Caption", "layout" to "Layout", "audio" to "Audio"), tab) { tab = it }
+            ClipOptionChoices("Editing tools", if (initial.nativeTemplate != null) listOf("caption" to "Caption", "audio" to "Audio") else listOf("hook" to "Hook", "caption" to "Caption", "layout" to "Layout", "audio" to "Audio"), tab) { tab = it }
             when (tab) {
                 "hook" -> {
                     if (choices.size > 1) {
@@ -116,7 +117,7 @@ internal fun QuickMomentDialog(moment: MomentCandidate, initial: BatchOptions, s
                         Text("Applied only to this moment when creating a separate native project. The style sample above does not simulate cuts.", color = ConcatColors.fgMuted)
                     }
                     OptionToggle("Opening title", value.title, true) { value = value.copy(title = it) }
-                    OptionToggle("Hook zoom", value.hookZoom, true) { value = value.copy(hookZoom = it) }
+                    if (initial.podcast == null) OptionToggle("Hook zoom", value.hookZoom, true) { value = value.copy(hookZoom = it) }
                     OptionToggle("Semantic emoji", value.autoEmoji, true) { value = value.copy(autoEmoji = it) }
                     OptionToggle("Progress bar", value.progress, true) { value = value.copy(progress = it) }
                 }
@@ -127,14 +128,14 @@ internal fun QuickMomentDialog(moment: MomentCandidate, initial: BatchOptions, s
                     ClipOptionChoices("Words", listOf("style" to "Default","short" to "Short","twoLines" to "Two lines","oneWord" to "One word"), value.captionLayout) { value = value.copy(captionLayout = it) }
                 }
                 "layout" -> {
-                    ClipOptionChoices("Framing", listOf("fit" to "Fit", "cover" to "Fill", "face" to "Face", "dominant" to "Active speaker"), value.reframe) { value = value.copy(reframe = it) }
+                    if (initial.podcast == null) ClipOptionChoices("Framing", listOf("fit" to "Fit", "cover" to "Fill", "face" to "Face", "dominant" to "Active speaker"), value.reframe) { value = value.copy(reframe = it) }
                     ClipOptionChoices("Background", listOf("none" to "Black","blur" to "Blur","color" to "Solid"), value.background) { value = value.copy(background = it) }
                     OutlinedTextField(value.watermark, { value = value.copy(watermark = it.take(60)) }, label = { Text("Watermark") })
                 }
                 else -> {
                     Text("Source volume: ${value.sourceVolume}%")
                     Slider(value.sourceVolume.toFloat(), { value = value.copy(sourceVolume = it.toInt()) }, valueRange = 0f..100f)
-                    OptionToggle("Intro/outro fade", value.fade, true) { value = value.copy(fade = it) }
+                    if (initial.nativeTemplate == null) OptionToggle("Intro/outro fade", value.fade, true) { value = value.copy(fade = it) }
                 }
             }
             OptionToggle("Apply to all selected moments", all, true) { all = it }

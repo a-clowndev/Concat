@@ -119,6 +119,8 @@ internal data class BatchOptions(
     val background: String = "none",
     val backgroundColor: String = "#101114",
     val sourceVolume: Int = 100,
+    val nativeTemplate: NativeTemplatePlan? = null,
+    val podcast: PodcastSplit? = null,
 ) {
     init {
         require(aspect in setOf("source", "portrait", "landscape", "square"))
@@ -128,8 +130,12 @@ internal data class BatchOptions(
         require(captionLayout in setOf("style", "short", "twoLines", "oneWord"))
         require(background in setOf("none", "blur", "color") && backgroundColor.matches(Regex("#[0-9A-Fa-f]{6}")))
         require(sourceVolume in 0..100)
+        require(nativeTemplate == null || podcast == null)
     }
     val assets: List<String> get() = (listOf(broll).filter { it.isNotBlank() } + brollPaths).distinct()
+    val managedAssets: List<String> get() = (assets + nativeTemplate?.assets.orEmpty() + listOfNotNull(podcast?.cameraPath).filter { it.isNotBlank() }).distinct()
+    val layoutReady: Boolean get() = (nativeTemplate?.ready ?: true) && (podcast?.ready ?: true)
+
 
     fun legacyFingerprint(): String = java.security.MessageDigest.getInstance("SHA-256")
         .digest(listOf(captions, style, placement, title, watermark, zoom, broll, progress, emoji, fade)
@@ -138,7 +144,7 @@ internal data class BatchOptions(
 
     fun legacyCompatible() = aspect == "portrait" && reframe == "fit" && resolution == 0 && fps == 0 &&
         quality.isEmpty() && keywordHighlight && !autoEmoji && !hookZoom && brollPaths.isEmpty() &&
-        !autoBroll && !brollTransition && captionLayout == "style" && !stockBroll && background == "none" && sourceVolume == 100
+        !autoBroll && !brollTransition && captionLayout == "style" && !stockBroll && background == "none" && sourceVolume == 100 && nativeTemplate == null && podcast == null
 
     fun fingerprint(): String = java.security.MessageDigest.getInstance("SHA-256")
         .digest(listOf(captions, style, placement, title, watermark, zoom, broll, progress, emoji, fade,
@@ -146,6 +152,7 @@ internal data class BatchOptions(
             brollPaths.joinToString("\u0001"), autoBroll, brollTransition, captionLayout)
             .let { if (stockBroll) it + "stock-broll-v1" else it }
             .let { if (background != "none" || sourceVolume != 100) it + listOf("quick-style-v1", background, backgroundColor, sourceVolume) else it }
+            .let { if (nativeTemplate == null && podcast == null) it else it + listOf("native-layout-v1", nativeTemplate?.fingerprint().orEmpty(), podcast?.fingerprint().orEmpty()) }
             .joinToString("\u0000").toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 }

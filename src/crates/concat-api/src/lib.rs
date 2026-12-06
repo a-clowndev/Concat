@@ -639,7 +639,8 @@ impl Api {
                 path,
                 clip_id,
                 file,
-            } => view(self.replace(&path, &clip_id, &file)?),
+                source_start,
+            } => view(self.replace(&path, &clip_id, &file, source_start)?),
             Request::ClipsReverse { path, clip_id } => {
                 Ok(Reply::Started(self.reverse(&path, &clip_id)?))
             }
@@ -1795,7 +1796,7 @@ impl Api {
     }
 
     /// [`Request::ClipsReplace`].
-    fn replace(&mut self, path: &str, clip_id: &str, file: &str) -> Result<EditorView, ApiError> {
+    fn replace(&mut self, path: &str, clip_id: &str, file: &str, source_start: Option<f64>) -> Result<EditorView, ApiError> {
         let (item, start, covered) = {
             let clip = facts(&self.session(path)?.document(), clip_id)?;
             (clip.id, clip.source_start, clip.duration * clip.speed)
@@ -1803,9 +1804,19 @@ impl Api {
         let summary = media::probe(file).map_err(ApiError::failed)?;
         // A still has no in-point; a file too short to show the clip's
         // span from its in-point shows it from its start.
-        let from = match summary.duration {
-            Some(length) if start + covered > length => 0.0,
-            _ => start,
+        let from = if let Some(explicit) = source_start {
+            if !explicit.is_finite() || explicit < 0.0
+                || !covered.is_finite() || covered <= 0.0
+                || !summary.duration.is_some_and(|length| explicit + covered <= length + 0.001)
+            {
+                return Err(ApiError::invalid("the file does not cover the requested exact source range"));
+            }
+            explicit
+        } else {
+            match summary.duration {
+                Some(length) if start + covered > length => 0.0,
+                _ => start,
+            }
         };
         self.apply_doc(
             path,
@@ -3649,6 +3660,7 @@ mod tests {
             path: path.clone(),
             clip_id: clip_id.clone(),
             file: "/nowhere/else.mp4".to_owned(),
+            source_start: None,
         }));
         err(api.dispatch(Request::ClipsFreeze {
             path,

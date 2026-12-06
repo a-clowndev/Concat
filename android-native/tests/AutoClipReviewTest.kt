@@ -61,6 +61,31 @@ fun main() {
         check(AutomaticPipeline(30.0, 5).count == 5)
         val rich = options.copy(aspect = "portrait", reframe = "face", resolution = 1080, quality = "Higher",
             autoEmoji = true, hookZoom = true, brollPaths = listOf("/a.mp4", "/b.jpg"), autoBroll = true, brollTransition = true, stockBroll = true)
+        val nativePlan = NativeTemplatePlan("/templates/duet", "Duet", "a".repeat(64), listOf(
+            NativeSlotBinding("primary", "Speaker", "video", 5.0, "primary"),
+            NativeSlotBinding("angle", "Guest", "video", 5.0, "camera", "/guest.mp4", 1.0),
+            NativeSlotBinding("logo", "Logo", "image", 5.0, "asset", "/logo.png")))
+        val native = rich.copy(nativeTemplate = nativePlan)
+        check(native.layoutReady && native.managedAssets.containsAll(listOf("/guest.mp4", "/logo.png")))
+        check(native.fingerprint() != rich.fingerprint())
+        check(!native.forTemplate().layoutReady && native.forTemplate().managedAssets.isEmpty())
+        check(native.applyTemplate(native.forTemplate()).nativeTemplate == nativePlan)
+        val split = rich.copy(podcast = PodcastSplit("/guest.mp4", -0.5))
+        check(split.layoutReady && !split.forTemplate().layoutReady)
+        check(split.fingerprint() != split.copy(podcast = PodcastSplit("/guest.mp4", 0.0)).fingerprint())
+        for (layout in listOf(native, split)) {
+            val props = java.util.Properties()
+            layout.write(props, "layout")
+            check(readBatchOptions(props, "layout") == layout)
+            val snapshot = enhanced.copy(jobOptions = layout)
+            store.save(snapshot)
+            check(store.load() == snapshot)
+        }
+        check(templateSourceStart(10.0, 8.0, 3.0, 2.0, 4.0, -1.0, 30.0, 30.0) == 10.0)
+        check(runCatching { templateSourceStart(10.0, 4.0, 3.0, 2.0, 4.0, 0.0, 30.0, 30.0) }.isFailure)
+        check(runCatching { templateSourceStart(10.0, 8.0, 2.0, 2.0, 4.0, -20.0, 30.0, 30.0) }.isFailure)
+        check(stackedCameraScale(1080, 1920, 1080, 1920) == 0.5)
+        check(stackedCameraScale(1920, 1080, 1080, 1920) == 1.0)
         val editorial = PlannedMoment(first.id, 6.0, 20.0, 0.0)
         check(editorialSlices(editorial, 5.0, 30.0, first, "cut") == listOf(6.0 to 4.0, 13.0 to 13.0))
         check(editorialSlices(editorial, 5.0, 30.0, first, "hook") == listOf(14.0 to 2.0, 6.0 to 8.0, 16.0 to 10.0))

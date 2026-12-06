@@ -132,7 +132,7 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
     fun saveDefaults() {
         // Never store media file paths or provider secrets as global defaults.
         val render = StringWriter().apply {
-            Properties().apply { options.copy(broll = "", brollPaths = emptyList(), stockBroll = false).write(this, "render") }.store(this@apply, null)
+            Properties().apply { options.forTemplate().write(this, "render") }.store(this@apply, null)
         }.toString()
         defaults.edit().putString("render", render).putString("language", language ?: "auto")
             .putString("model", model).putInt("target", target.toInt()).putInt("count", count)
@@ -314,7 +314,7 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
             confirmClean = false
             scope.launch {
                 archiveBusy = true
-                try { info = "Freed " + (queue.cleanUnusedStaging(options.assets) / 1_000_000) + " MB." }
+                try { info = "Freed " + (queue.cleanUnusedStaging(options.managedAssets + overrides.values.flatMap { it.render.managedAssets }) / 1_000_000) + " MB." }
                 catch (e: CancellationException) { throw e }
                 catch (e: Exception) { error = e.message ?: "Cleanup failed; files retained." }
                 finally { archiveBusy = false }
@@ -414,7 +414,7 @@ internal fun AiClipQueueScreen(onBack: () -> Unit, onOpen: (String, String?) -> 
                     if (loadingAssets) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
             }
-            Button(modifier = Modifier.fillMaxWidth(), enabled = !loadingAssets && inputs.isNotEmpty() &&
+            Button(modifier = Modifier.fillMaxWidth(), enabled = !loadingAssets && inputs.isNotEmpty() && options.layoutReady && overrides.values.all { it.render.layoutReady } &&
                 (!requireLocal || compatible.any { it.id == model }) &&
                 (!transcript.remote || (transcript.routes.any { it.enabled } && language in listOf(null, "id", "en"))) && (!moment.remote || moment.routes.any { it.enabled }) && moment.strategy.acceptsTarget(target),
                 onClick = {
@@ -473,12 +473,13 @@ private fun SourceOverrideDialog(input: ClipJobInput, existing: ClipSourceOverri
             ClipOptionChoices("Maximum clips", (1..6).map { it.toString() to "Top $it" }, count.toString()) { count = it.toInt() }
             MomentStrategyControls(plan, true) { plan = it }
             ClipTemplateControls(render, true) { render = it }
+            NativeLayoutControls(render, true) { render = it }
             BackgroundAndAudioOptions(render, true) { render = it }
             if (!plan.strategy.acceptsTarget(target)) Text("Duration is outside the strategy bounds.", color = ConcatColors.warn)
             TextButton(onClick = onReset) { Text("Use shared batch settings") }
         } },
-        confirmButton = { TextButton(enabled = plan.strategy.acceptsTarget(target) && (!plan.remote || plan.routes.any { it.enabled }),
-            onClick = { onSave(ClipSourceOverride(target, count, automatic, plan.json().toString(), render.forTemplate())) }) { Text("Save source override") } },
+        confirmButton = { TextButton(enabled = render.layoutReady && plan.strategy.acceptsTarget(target) && (!plan.remote || plan.routes.any { it.enabled }),
+            onClick = { onSave(ClipSourceOverride(target, count, automatic, plan.json().toString(), render.copy(broll = "", brollPaths = emptyList(), stockBroll = false))) }) { Text("Save source override") } },
         dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } })
 }
 

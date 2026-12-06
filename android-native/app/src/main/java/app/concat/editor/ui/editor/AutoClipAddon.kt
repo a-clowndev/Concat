@@ -616,7 +616,9 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                 check(source.matches(original)) { "Original source changed." }
                 val file = File(source.path).let { if (it.isAbsolute) it else File(path, source.path) }
                 check(file.isFile) { "Source file not found." }
-                require(batchOptions.assets.all { File(it).isFile }) { "Saved B-roll file is missing. Clear the batch and choose new media." }
+                require(batchOptions.layoutReady && batchOptions.managedAssets.all { File(it).isFile }) {
+                    "Saved layout/B-roll media is missing. Clear the batch and rebind its media."
+                }
                 val format = if (batchOptions.aspect == "source" || batchOptions.fps == 0)
                     sourceVideoFormat(api.request(JSONObject().put("method", "media.probe").put("path", file.absolutePath)) as JSONObject) else null
                 val rateNum = if (batchOptions.fps > 0) batchOptions.fps.toLong() else checkNotNull(format).rateNum
@@ -643,6 +645,27 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                     var target: String? = null
                     try {
                         if (existing == null) {
+                            if (options.nativeTemplate != null) {
+                                require(draft?.editChoice == null || draft.editChoice == "none") {
+                                    "Fixed native templates preserve their own timing. Clear the proposed cut/reorder or choose a standard recipe."
+                                }
+                                val native = instantiateMomentTemplate(api, app.projectsDir.absolutePath, name,
+                                    options.nativeTemplate, file.absolutePath, range, options.sourceVolume) { created ->
+                                    check(created != path)
+                                    target = created
+                                    if (externalOwner?.startsWith("queue-") == true) app.clipQueue.markRendering(created)
+                                }
+                                if (options.captions) for (clip in native.primary) {
+                                    val timed = segmentsFor(review, clip, range.id, options.keywordHighlight)
+                                    if (timed.isNotEmpty()) api.captionsPlace(native.path, clip.id, timed, options.placement,
+                                        "medium", options.style, captionLayout(options.captionLayout))
+                                }
+                                api.save(native.path)
+                                existing = MomentOutput(range.id, range.sourceStart, range.duration, native.path, config = config,
+                                    note = "Native template ${options.nativeTemplate.name} · fixed layout timing; original source preserved.")
+                                state.update { st -> st.copy(outputs = st.outputs + checkNotNull(existing)) }
+                                checkpoint()
+                            } else {
                             val (width, height) = when (options.aspect) {
                                 "portrait" -> 1080 to 1920
                                 "landscape" -> 1920 to 1080
@@ -667,6 +690,9 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                     kotlin.math.abs(clip.duration - slice.second) < 1.0 / output.fps
                             }) { "Output source ranges differ." }
                             val totalDuration = clips.sumOf { it.duration }
+                            options.podcast?.let { split ->
+                                output = applyPodcastSplit(api, created, output, clips, split)
+                            }
                             if (options.background != "none") {
                                 val background = JSONObject().put("kind", options.background)
                                 if (options.background == "color") background.put("color", options.backgroundColor)
@@ -686,6 +712,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                 }
                             }
                             val notes = mutableListOf<String>()
+                            if (options.podcast != null) notes += "Two synchronized editable cameras; main speech retained."
                             if (slices.size > 1) notes += "Editorial ${draft?.editChoice} applied · ${"%.1f".format(totalDuration)}s output; original source window preserved."
                             val stockSlots = mutableListOf<BrollSlot>()
                             if (options.stockBroll) {
@@ -790,7 +817,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                 } else 1.0
                                 val baseScale = if (options.reframe == "fit") 1.0 else cover
                                 var faceKeys: List<FancamTransformKey> = emptyList()
-                                if (options.reframe in setOf("face", "dominant")) {
+                                if (options.podcast == null && options.reframe in setOf("face", "dominant")) {
                                     try {
                                         state.update { it.copy(stage = "Batch tracking face " + (completed + 1) + "/" + ranges.size) }
                                         faceKeys = withContext(Dispatchers.IO) {
@@ -819,7 +846,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                     } catch (e: CancellationException) { throw e }
                                     catch (_: Exception) { notes += "Face tracking unavailable; used centered fill." }
                                 }
-                                if (options.reframe != "fit" || options.zoom || options.hookZoom) {
+                                if (options.podcast == null && (options.reframe != "fit" || options.zoom || options.hookZoom)) {
                                     val keys = if (faceKeys.isNotEmpty()) faceKeys else {
                                         val times = (listOf(0.0, clip.duration) + if (options.hookZoom)
                                             (listOf(0.0) + localCues.map { it.at }).flatMap { t -> listOf(t, t+.25,t+.8,t+1.4) } else emptyList())
@@ -861,6 +888,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             existing = saved
                             state.update { it.copy(outputs = it.outputs + saved) }
                             checkpoint()
+                            }
                         } else {
                             val existingPath = checkNotNull(existing).project
                             check(existingPath != path)
@@ -1249,7 +1277,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(1, 3, 6).forEach { n ->
                         OutlinedButton(onClick = { automaticCount = n },
-                            enabled = !busy && pick != null && readyToTranscribe && momentPlan.strategy.acceptsTarget(target) &&
+                            enabled = !busy && pick != null && readyToTranscribe && render.layoutReady && momentPlan.strategy.acceptsTarget(target) &&
                                 app.exports.state.value !is ExportState.Running) { Text("Top $n") }
                     }
                 }
@@ -1297,7 +1325,7 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                     render.placement, render.title, render.watermark, render.zoom, leaseHeld = true,
                                     optionsOverride = render.copy(export = true))
                             }
-                        }, enabled = canReview && momentPlan.strategy.acceptsTarget(target) && !brollLoading && app.exports.state.value !is ExportState.Running) {
+                        }, enabled = canReview && render.layoutReady && momentPlan.strategy.acceptsTarget(target) && !brollLoading && app.exports.state.value !is ExportState.Running) {
                             Text("Rank and export top $count automatically")
                         }
                     }
@@ -1443,12 +1471,12 @@ internal fun AutoClipAddon(model: AutoClipViewModel, editor: EditorViewModel, pr
                                 editor.stopMomentPreview()
                                 model.separateOutputs(editor, selected, false, render.captions, render.style, render.placement, render.title, render.watermark, render.zoom,
                                     optionsOverride = render.copy(export = false))
-                            }, enabled = canReview && selected.isNotEmpty() && !brollLoading, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiClip_createSeparateProjects)) }
+                            }, enabled = canReview && selected.isNotEmpty() && render.layoutReady && !brollLoading, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiClip_createSeparateProjects)) }
                             Button(onClick = {
                                 editor.stopMomentPreview()
                                 model.separateOutputs(editor, selected, true, render.captions, render.style, render.placement, render.title, render.watermark, render.zoom,
                                     optionsOverride = render.copy(export = true))
-                            }, enabled = canReview && selected.isNotEmpty() && !brollLoading, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiClip_createAndExportSelected)) }
+                            }, enabled = canReview && selected.isNotEmpty() && render.layoutReady && !brollLoading, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiClip_createAndExportSelected)) }
                             Text(stringResource(R.string.phoneAiClip_usesTheSelectedRenderSettings), color = ConcatColors.fgMuted)
                         }
                         if (state.outputs.isNotEmpty()) {

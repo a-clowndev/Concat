@@ -131,15 +131,15 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
             val queueStaging = jobs.value.map { File(app.filesDir, "ai-clip-sources/${it.id}").canonicalPath }
             fun retain(path: String) { if (path.isNotBlank()) protected += File(path).canonicalPath }
             draftAssets.forEach(::retain)
-            jobs.value.forEach { job -> retain(job.localFile); job.config.render.assets.forEach(::retain) }
+            jobs.value.forEach { job -> retain(job.localFile); job.config.render.managedAssets.forEach(::retain) }
             // All saved reviews, including ones whose queue record was removed.
             withContext(Dispatchers.IO) {
                 File(app.filesDir, "auto-clip-reviews").listFiles().orEmpty().filter { it.extension == "properties" }.forEach { file ->
                     val review = AutoClipReviewStore(file).load() // fail closed on corrupted review
                     review.source?.path?.takeIf { File(it).isAbsolute }?.let(::retain)
                     review.resumeToken.takeIf { it.isNotBlank() }?.let { resumeTokens += it }
-                    listOf(review.jobOptions, review.automatic?.options, review.batch?.options).filterNotNull()
-                        .flatMap { it.assets }.forEach(::retain)
+                    (listOf(review.jobOptions, review.automatic?.options, review.batch?.options) + review.drafts.values.map { it.renderOverride }).filterNotNull()
+                        .flatMap { it.managedAssets }.forEach(::retain)
                 }
             }
             val paths = (app.api.listProjects().map { it.path } + app.projectsDir.listFiles().orEmpty()

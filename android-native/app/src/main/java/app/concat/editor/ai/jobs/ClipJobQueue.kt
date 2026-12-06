@@ -54,7 +54,11 @@ internal fun snapshotClipJobs(inputs: List<ClipJobInput>, base: ClipJobConfig,
     overrides: Map<String, ClipSourceOverride> = emptyMap()): List<ClipQueueJob> {
     val unique = inputs.distinctBy { it.kind to it.value }
     require(unique.size in 1..20) { "Choose between 1 and 20 distinct videos per batch." }
-    return unique.map { ClipQueueJob(it, overrides[it.value]?.resolve(base) ?: base) }
+    return unique.map { input ->
+        val config = overrides[input.value]?.resolve(base) ?: base
+        require(config.render.layoutReady) { "Fill all layout slots for ${input.name}." }
+        ClipQueueJob(input, config)
+    }
 }
 
 internal data class ClipQueueJob(

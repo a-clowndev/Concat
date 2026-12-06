@@ -491,6 +491,10 @@ pub enum Request {
         clip_id: String,
         /// The new file.
         file: String,
+        /// Optional verified in-point. Refuse rather than fall back if the
+        /// file does not cover this exact source window.
+        #[serde(default)]
+        source_start: Option<f64>,
     },
     /// Writes the span a video or sound clip shows of its file backwards,
     /// into the project's cache, as a job: [`Event::ReverseProgress`] as it

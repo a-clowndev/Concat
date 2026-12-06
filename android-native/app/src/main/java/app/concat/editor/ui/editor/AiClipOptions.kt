@@ -114,10 +114,29 @@ internal fun ClipRenderOptions(options: BatchOptions, enabled: Boolean, change: 
             })
     }
     ClipTemplateControls(options, enabled, change)
+    NativeLayoutControls(options, enabled, change)
+    if (options.nativeTemplate != null) {
+        Text("Native template owns canvas, layout, effects and overlays. Only source volume, generated subtitles and export settings are applied here.", color = ConcatColors.fgMuted)
+        OptionToggle(stringResource(R.string.phoneAiClip_transcriptCaptions), options.captions, enabled) { change(options.copy(captions = it)) }
+        if (options.captions) {
+            if (styles.isNotEmpty() && enabled) CaptionStyleCards(styles, options.style) { change(options.copy(style = it)) }
+            else ClipOptionChoices("Caption style", listOf("classic", "highlight", "karaoke", "pop", "box", "editorial").map { "concat." + it to it }, options.style, enabled) { change(options.copy(style = it)) }
+            ClipOptionChoices("Position", listOf("bottom", "middle", "top").map { it to it }, options.placement, enabled) { change(options.copy(placement = it)) }
+        }
+        if (options.captions) {
+            ClipOptionChoices(stringResource(R.string.phoneAiClip_wordsOnScreen), CAPTION_LAYOUTS.map { it.first to stringResource(it.second) }, options.captionLayout, enabled) { change(options.copy(captionLayout = it)) }
+            OptionToggle(stringResource(R.string.phoneAiClip_highlightSpokenKeywords), options.keywordHighlight, enabled) { change(options.copy(keywordHighlight = it)) }
+        }
+        Text("Primary source volume: ${options.sourceVolume}%")
+        Slider(options.sourceVolume.toFloat(), { change(options.copy(sourceVolume = it.toInt())) }, valueRange = 0f..100f, enabled = enabled)
+        ClipOptionChoices("MP4 resolution", listOf(480,720,1080,1440,2160).map { it.toString() to "${it}p" }, options.resolution.toString(), enabled) { change(options.copy(resolution = it.toInt())) }
+        ClipOptionChoices("MP4 quality", listOf("Smaller","Recommended","Higher").map { it to it }, options.quality, enabled) { change(options.copy(quality = it)) }
+        return
+    }
     ClipCompositionPreview(options, previewSource, previewTitle, previewCaption, previewOffset, enabled)
     BackgroundAndAudioOptions(options, enabled, change)
     ClipOptionChoices(stringResource(R.string.phoneAiClip_canvas), listOf("portrait" to "9:16", "landscape" to "16:9", "square" to "1:1", "source" to stringResource(R.string.phoneAiClip_original)), options.aspect, enabled) { change(options.copy(aspect = it)) }
-    ClipOptionChoices(stringResource(R.string.phoneAiClip_reframe), listOf("fit" to stringResource(R.string.phoneAiClip_fullFrame), "cover" to stringResource(R.string.phoneAiClip_centerFill), "face" to stringResource(R.string.phoneAiClip_followFace), "dominant" to stringResource(R.string.phoneAiClip_activeSpeaker)), options.reframe, enabled) { change(options.copy(reframe = it)) }
+    if (options.podcast == null) ClipOptionChoices(stringResource(R.string.phoneAiClip_reframe), listOf("fit" to stringResource(R.string.phoneAiClip_fullFrame), "cover" to stringResource(R.string.phoneAiClip_centerFill), "face" to stringResource(R.string.phoneAiClip_followFace), "dominant" to stringResource(R.string.phoneAiClip_activeSpeaker)), options.reframe, enabled) { change(options.copy(reframe = it)) }
     OptionToggle(stringResource(R.string.phoneAiClip_transcriptCaptions), options.captions, enabled) { change(options.copy(captions = it)) }
     if (options.captions) {
         if (styles.isNotEmpty() && enabled) CaptionStyleCards(styles, options.style) { change(options.copy(style = it)) }
@@ -129,8 +148,8 @@ internal fun ClipRenderOptions(options: BatchOptions, enabled: Boolean, change: 
     }
     OptionToggle(stringResource(R.string.phoneAiClip_openingTitle), options.title, enabled) { change(options.copy(title = it)) }
     OptionToggle(stringResource(R.string.phoneAiClip_timedEmojiCues), options.autoEmoji, enabled) { change(options.copy(autoEmoji = it)) }
-    OptionToggle(stringResource(R.string.phoneAiClip_hookZoom), options.hookZoom, enabled) { change(options.copy(hookZoom = it)) }
-    OptionToggle(stringResource(R.string.phoneAiClip_gentleZoom), options.zoom, enabled) { change(options.copy(zoom = it)) }
+    if (options.podcast == null) OptionToggle(stringResource(R.string.phoneAiClip_hookZoom), options.hookZoom, enabled) { change(options.copy(hookZoom = it)) }
+    if (options.podcast == null) OptionToggle(stringResource(R.string.phoneAiClip_gentleZoom), options.zoom, enabled) { change(options.copy(zoom = it)) }
     OptionToggle(stringResource(R.string.phoneAiClip_animatedProgressBar), options.progress, enabled) { change(options.copy(progress = it)) }
     OptionToggle(stringResource(R.string.phoneAiClip_introOutroFade), options.fade, enabled) { change(options.copy(fade = it)) }
     OutlinedTextField(options.watermark, { change(options.copy(watermark = it.take(60))) }, label = { Text(stringResource(R.string.phoneAiClip_watermark)) }, enabled = enabled, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -163,6 +182,10 @@ internal fun ClipRenderOptions(options: BatchOptions, enabled: Boolean, change: 
 /** A composition estimate over a real media frame, not a substitute for native render. */
 @Composable
 internal fun ClipCompositionPreview(options: BatchOptions, source: String?, title: String, caption: String, offset: Double, enabled: Boolean) {
+    if (options.nativeTemplate != null) {
+        Text("Native library template: review its real output in the original editor.", color = ConcatColors.fgMuted)
+        return
+    }
     val context = LocalContext.current
     val app = context.applicationContext.concat
     var request by remember(source, offset, options, title, caption) { mutableIntStateOf(0) }
@@ -242,7 +265,7 @@ internal fun ClipCompositionPreview(options: BatchOptions, source: String?, titl
             if (options.progress) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(.65f).height(4.dp).background(ConcatColors.accent))
         }
     }
-    Text(if (bitmap != null) stringResource(R.string.phoneAiClip_sourceFrameWithEstimatedOverlays) else stringResource(R.string.phoneAiClip_sourcePreviewIsAvailableAfter), color = ConcatColors.fgMuted)
+    Text(if (options.podcast != null) "Main-camera frame; tap Native sample for the actual two-camera layout." else if (bitmap != null) stringResource(R.string.phoneAiClip_sourceFrameWithEstimatedOverlays) else stringResource(R.string.phoneAiClip_sourcePreviewIsAvailableAfter), color = ConcatColors.fgMuted)
     if (source != null && !source.startsWith("content://") && java.io.File(source).isFile) {
         OutlinedButton(enabled = enabled && !nativeRunning, onClick = { request++ }, modifier = Modifier.fillMaxWidth()) {
             Text(stringResource(R.string.phoneAiClip_nativeSample))

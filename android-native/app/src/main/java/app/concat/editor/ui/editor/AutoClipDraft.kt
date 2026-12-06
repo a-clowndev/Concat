@@ -12,6 +12,17 @@ internal fun BatchOptions.write(p: Properties, key: String) {
     put("keywordHighlight", keywordHighlight); put("autoEmoji", autoEmoji); put("hookZoom", hookZoom)
     put("autoBroll", autoBroll); put("brollTransition", brollTransition); put("captionLayout", captionLayout); put("stockBroll", stockBroll)
     put("background", background); put("backgroundColor", backgroundColor); put("sourceVolume", sourceVolume)
+    nativeTemplate?.let { template ->
+        put("nativeTemplate.path", template.path); put("nativeTemplate.name", template.name)
+        put("nativeTemplate.digest", template.digest); put("nativeTemplate.slots", template.slots.size)
+        template.slots.forEachIndexed { i, slot ->
+            put("nativeTemplate.slot.$i.id", slot.id); put("nativeTemplate.slot.$i.name", slot.name)
+            put("nativeTemplate.slot.$i.kind", slot.kind); put("nativeTemplate.slot.$i.seconds", slot.seconds)
+            put("nativeTemplate.slot.$i.role", slot.role); put("nativeTemplate.slot.$i.asset", slot.asset)
+            put("nativeTemplate.slot.$i.offset", slot.offset)
+        }
+    }
+    podcast?.let { put("podcast.exists", true); put("podcast.camera", it.cameraPath); put("podcast.offset", it.offset) }
     put("assets", brollPaths.size)
     brollPaths.forEachIndexed { i, path -> put("asset.$i", path) }
 }
@@ -19,13 +30,22 @@ internal fun readBatchOptions(p: Properties, key: String): BatchOptions {
     fun v(name: String, fallback: String = "") = p.getProperty("$key.$name", fallback)
     fun b(name: String, fallback: Boolean = false) = v(name, fallback.toString()).toBooleanStrict()
     fun n(name: String, fallback: Int = 0) = v(name, fallback.toString()).toInt()
+    val template = v("nativeTemplate.path").takeIf { it.isNotBlank() }?.let { path ->
+        NativeTemplatePlan(path, v("nativeTemplate.name"), v("nativeTemplate.digest"),
+            List(n("nativeTemplate.slots").also { require(it in 1..20) }) { i ->
+                val k = "nativeTemplate.slot.$i"
+                NativeSlotBinding(v("$k.id"), v("$k.name"), v("$k.kind"), v("$k.seconds").toDouble(),
+                    v("$k.role"), v("$k.asset"), v("$k.offset", "0").toDouble())
+            })
+    }
+    val podcast = if (b("podcast.exists")) PodcastSplit(v("podcast.camera"), v("podcast.offset", "0").toDouble()) else null
     return BatchOptions(b("export"), b("captions", true), v("style", "concat.highlight"), v("placement", "bottom"),
         b("title"), v("watermark"), b("zoom"), v("broll"), b("progress"), v("emoji"), b("fade"),
         v("aspect", "portrait"), v("reframe", "fit"), n("resolution"), n("fps"), v("quality"),
         b("keywordHighlight", true), b("autoEmoji"), b("hookZoom"),
         List(n("assets").also { require(it in 0..10) }) { v("asset.$it").also { path -> require(path.isNotBlank()) } },
         b("autoBroll"), b("brollTransition"), v("captionLayout", "style"), b("stockBroll"),
-        v("background", "none"), v("backgroundColor", "#101114"), n("sourceVolume", 100))
+        v("background", "none"), v("backgroundColor", "#101114"), n("sourceVolume", 100), template, podcast)
 }
 
 /** Correct a source word or segment within its original timing bounds. */
@@ -102,9 +122,18 @@ internal fun BatchOptions.withQuickStyle(styleOptions: BatchOptions?): BatchOpti
 
 /** Reusable render recipes are data, not a second timeline or renderer.
  * No file path, key, or opt-in network consent is persisted in a recipe. */
-internal fun BatchOptions.forTemplate(): BatchOptions = copy(broll = "", brollPaths = emptyList(), stockBroll = false)
+internal fun BatchOptions.forTemplate(): BatchOptions = copy(broll = "", brollPaths = emptyList(), stockBroll = false,
+    nativeTemplate = nativeTemplate?.withoutAssets(), podcast = podcast?.copy(cameraPath = ""))
 internal fun BatchOptions.applyTemplate(template: BatchOptions): BatchOptions =
-    template.forTemplate().copy(broll = broll, brollPaths = brollPaths, stockBroll = stockBroll, export = export)
+    template.copy(broll = broll, brollPaths = brollPaths, stockBroll = stockBroll, export = export,
+        nativeTemplate = template.nativeTemplate?.let { incoming ->
+            incoming.copy(slots = incoming.slots.map { slot ->
+                if (slot.asset.isNotBlank()) slot else slot.copy(asset = nativeTemplate?.takeIf { it.digest == incoming.digest }
+                    ?.slots?.firstOrNull { it.id == slot.id && it.role == slot.role }?.asset.orEmpty())
+            })
+        },
+        podcast = template.podcast?.let { incoming -> if (incoming.cameraPath.isNotBlank()) incoming else incoming.copy(cameraPath = podcast?.cameraPath.orEmpty()) })
+
 
 
 /** All ranges are absolute source times, snapped to the same frame grid as the
@@ -134,4 +163,69 @@ internal fun editorialCaptionWindow(lines: List<SpeechLine>, slices: List<Pair<D
                 words = line.words.map { it.copy(start = it.start + cursor, end = it.end + cursor) })
         }.also { cursor += length }
     }
+}
+
+/** Native library layout and source bindings, not a parallel renderer.
+ * The primary slot supplies original speech. Other moment/camera video slots
+ * are muted copies; asset slots retain the creator's own sound settings. */
+internal data class NativeSlotBinding(
+    val id: String, val name: String, val kind: String, val seconds: Double,
+    val role: String = "asset", val asset: String = "", val offset: Double = 0.0,
+) {
+    init {
+        require(id.isNotBlank() && id.length <= 160 && name.length <= 240)
+        require(kind in setOf("video", "image", "audio") && seconds.isFinite() && seconds >= 0)
+        require(role in setOf("primary", "moment", "asset", "camera") && (role == "asset" || kind == "video"))
+        require(asset.length <= 4096 && offset.isFinite() && offset in -86400.0..86400.0)
+    }
+    val ready get() = role in setOf("primary", "moment") || asset.isNotBlank()
+}
+
+internal data class NativeTemplatePlan(val path: String, val name: String, val digest: String, val slots: List<NativeSlotBinding>) {
+    init {
+        require(path.isNotBlank() && path.length <= 4096 && name.length <= 240 && digest.matches(Regex("[a-f0-9]{64}")))
+        require(slots.size in 1..20 && slots.map { it.id }.distinct().size == slots.size)
+        require(slots.count { it.role == "primary" } == 1)
+    }
+    val ready get() = slots.all { it.ready }
+    val assets get() = slots.mapNotNull { it.asset.takeIf { path -> path.isNotBlank() && it.role in setOf("asset", "camera") } }.distinct()
+    fun withoutAssets() = copy(slots = slots.map { it.copy(asset = "") })
+    fun fingerprint(): String = layoutHash(listOf(path, name, digest) + slots.flatMap { listOf(it.id, it.kind, it.role, it.asset, it.offset.toString(), it.seconds.toString()) })
+}
+
+internal data class PodcastSplit(val cameraPath: String = "", val offset: Double = 0.0) {
+    init { require(cameraPath.length <= 4096 && offset.isFinite() && offset in -86400.0..86400.0) }
+    val ready get() = cameraPath.isNotBlank()
+    fun fingerprint() = layoutHash(listOf(cameraPath, offset.toString()))
+}
+
+internal fun layoutHash(parts: List<String>): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(parts.joinToString("") { "${it.length}:$it" }.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it.toInt() and 255) }
+
+/** Map a native slot's timeline placement onto an explicit source window.
+ * Fixed templates can use a shorter prefix; never read outside the selected
+ * moment or outside a synchronized camera file. Intro/outro stay in the template. */
+internal fun templateSourceStart(momentStart: Double, momentDuration: Double, timelineStart: Double,
+    primaryStart: Double, clipDuration: Double, offset: Double, fileDuration: Double, fps: Double): Double {
+    require(listOf(momentStart, momentDuration, timelineStart, primaryStart, clipDuration, offset, fileDuration, fps).all { it.isFinite() })
+    require(momentStart >= 0 && momentDuration > 0 && clipDuration > 0 && fps > 0)
+    val relative = timelineStart - primaryStart
+    val tolerance = 0.001
+    require(relative >= -tolerance && relative + clipDuration <= momentDuration + tolerance) {
+        "The selected moment is too short for the fixed native template. Extend its trim or choose a shorter template."
+    }
+    val start = momentStart + relative + offset
+    require(start >= -tolerance && start + clipDuration <= fileDuration + tolerance) {
+        "The synced video does not cover the selected template range. Check the camera timing or choose another file."
+    }
+    return start.coerceAtLeast(0.0)
+}
+
+/** Fit both independent cameras inside their own half of the native canvas. */
+internal fun stackedCameraScale(width: Int, height: Int, canvasWidth: Int, canvasHeight: Int): Double {
+    require(minOf(width, height, canvasWidth, canvasHeight) > 0)
+    val fullFit = minOf(canvasWidth.toDouble() / width, canvasHeight.toDouble() / height)
+    val halfFit = minOf(canvasWidth.toDouble() / width, canvasHeight / 2.0 / height)
+    return halfFit / fullFit
 }

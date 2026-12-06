@@ -209,6 +209,50 @@ object Smoke {
                         if (!controller.state.value.running) controller.releaseQueueController()
                         app.analysis.finish(owner)
                     }
+                    // Real native multi-slot layout and a manually synced second angle.
+                    // Keep the original batch receipt isolated for the queue re-export test.
+                    val cameraFile = File(app.cacheDir, "smoke-second-angle-${System.nanoTime()}.mp4")
+                    clip.copyTo(cameraFile)
+                    val layoutName = "smoke-layout-${System.nanoTime()}"
+                    val layoutPath = app.api.createProject(app.projectsDir.absolutePath, layoutName, 1080, 1920, 30)
+                    val layoutMedia = app.api.import(layoutPath, clip.absolutePath)
+                    val layoutId = layoutMedia.createdId ?: layoutMedia.media.first().id
+                    val layoutView = app.api.apply(layoutPath, JSONObject().put("op", "addMomentRanges")
+                        .put("mediaId", layoutId).put("trackId", layoutMedia.tracks.first().id).put("start", 0.0)
+                        .put("ranges", JSONArray().put(JSONArray().put(0.0).put(0.5))))
+                    val lead = layoutView.clips.single { it.kind == ClipKind.Video }
+                    val splitView = applyPodcastSplit(app.api, layoutPath, layoutView, listOf(lead), PodcastSplit(cameraFile.absolutePath, 0.1))
+                    val camera = splitView.clips.single { it.kind == ClipKind.Video && it.id != lead.id }
+                    check(camera.trackId != lead.trackId && camera.muted && camera.volume == 0.0)
+                    check(kotlin.math.abs(camera.sourceStart - 0.1) < .04 && camera.offsetY > .2 && checkNotNull(splitView.clip(lead.id)).offsetY < -.2)
+                    app.api.apply(layoutPath, Commands.batch(listOf(
+                        Commands.setMediaPlaceholder(lead.mediaId, true), Commands.setMediaPlaceholder(camera.mediaId, true))))
+                    app.api.save(layoutPath)
+                    val card = app.api.saveTemplate(layoutPath, layoutName)
+                    app.api.close(layoutPath, save = false)
+                    check(card.slots.size == 2)
+                    val binding = NativeTemplatePlan(card.path, card.name, nativeTemplateDigest(card.path), card.slots.map { slot ->
+                        NativeSlotBinding(slot.mediaId, slot.name, slot.kind, slot.seconds,
+                            if (slot.mediaId == lead.mediaId) "primary" else "camera",
+                            if (slot.mediaId == lead.mediaId) "" else cameraFile.absolutePath,
+                            if (slot.mediaId == lead.mediaId) 0.0 else 0.1)
+                    })
+                    val filled = instantiateMomentTemplate(app.api, app.projectsDir.absolutePath, layoutName + "-filled",
+                        binding, clip.absolutePath, PlannedMoment(candidate.id, 0.5, 1.0, 0.0), 50) {}
+                    try {
+                        val primary = filled.primary.single()
+                        val secondAngle = filled.view.clips.single { it.kind == ClipKind.Video && it.id != primary.id }
+                        check(kotlin.math.abs(primary.sourceStart - .5) < .04 && kotlin.math.abs(primary.volume - .5) < .001)
+                        check(kotlin.math.abs(secondAngle.sourceStart - .6) < .04 && secondAngle.muted && secondAngle.volume == 0.0)
+                        check(primary.trackId != secondAngle.trackId && primary.offsetY < -.2 && secondAngle.offsetY > .2)
+                        check(kotlin.math.abs(primary.duration - .5) < .001 && kotlin.math.abs(secondAngle.duration - .5) < .001)
+                        app.api.save(filled.path)
+                    } finally { app.api.close(filled.path, save = false) }
+                    val reopenedLayout = app.api.open(filled.path)
+                    try { check(reopenedLayout.clips.count { it.kind == ClipKind.Video } == 2) }
+                    finally { app.api.close(filled.path, save = false) }
+                    check(app.api.get(path).clip(sourceClip.id) == sourceClip)
+                    Log.i(TAG, "smoke: native multi-slot layout, exact source bindings, two-camera split and reopen passed")
                     // Unlike the controller-only smoke, this exercises the persisted queue claim,
                     // native project recovery, MediaStore publication, and edited-project re-export.
                     val queue = app.clipQueue
