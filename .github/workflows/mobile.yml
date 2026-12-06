@@ -482,6 +482,9 @@ jobs:
           espeak-ng -v id -s 135 -w "$RUNNER_TEMP/speech.wav" "Kenapa kopi terasa pahit? Pertama, gunakan air yang bersih. Jangan lupa mengukur jumlah kopi. Tips penting untuk membuat minuman adalah menjaga suhu air. Setelah itu, aduk secara perlahan. Ternyata waktu seduh sangat berpengaruh. Mari kita belajar membuat kopi yang enak bersama. Perhatikan rasa dan aroma sebelum menambahkan gula."
           ffmpeg -hide_banner -loglevel error -y -f lavfi -i color=c=black:s=640x360:r=24 -i "$RUNNER_TEMP/speech.wav" -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest "$RUNNER_TEMP/smoke-asr.mp4"
 
+      - name: Smoke wrapper release gate regression
+        run: bash scripts/ci/test-smoke-android-ci.sh
+
       - name: Start the APK on an emulator, and export on it
         timeout-minutes: 30
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
@@ -496,18 +499,9 @@ jobs:
           emulator-boot-timeout: 900
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim -camera-back none -camera-front none
           disable-animations: true
-          script: |
-            scripts/ci/smoke-android.sh --out smoke-android --wait 60 apk/Concat-*.apk
-            if [ "${{ matrix.api }}" == 35 ]; then
-              scripts/ci/smoke-android.sh --out smoke-android/export --no-install --export src/crates/concat-media/fixtures/picture-starts-late.mov --speech "$RUNNER_TEMP/smoke-asr.mp4" apk/Concat-*.apk
-              grep -q "smoke: real multilingual Whisper model download, Indonesian ASR, ranking and queue export passed" smoke-android/export/logcat.txt
-              grep -q "smoke: Android H264/AAC split-track mux and sample preservation passed" smoke-android/export/logcat.txt
-            else
-              scripts/ci/smoke-android.sh --out smoke-android/export --no-install --export src/crates/concat-media/fixtures/picture-starts-late.mov apk/Concat-*.apk
-            fi
-            grep -q "smoke: persistent queue MP4 publication and revision-aware re-export passed" smoke-android/export/logcat.txt
-            grep -q "smoke: native project archive restore and media relink passed" smoke-android/export/logcat.txt
-            grep -q "smoke: transient native style preview preserves original project history" smoke-android/export/logcat.txt
+          # This action executes each input line in a separate sh process.
+          # Keep the conditional and all required markers in a Bash script.
+          script: bash scripts/ci/smoke-android-ci.sh ${{ matrix.api }} apk/Concat-*.apk
 
       # The log, the screenshot and the rest, pass or fail.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
