@@ -40,3 +40,33 @@ Device acceptance (S20 FE / Android): open an archived review after removing the
 - Editor analysis and incomplete transcript resume now submit to the existing process-owned foreground queue after saving/closing the native editor. The persistent PROJECT job stores the exact selected source clip/window, absolute asset path, review UUID and configuration. A new analysis creates its own independent review; retries retain its ID and source, and previously resolved gallery/link reviews are pinned before later analyses replace the project pointer.
 - Manual background analysis transcribes and ranks for Review Moments (no forced export); automatic mode still exports as configured. Minimize returns to Projects without cancelling. Only the source project and active output project are reserved; other projects can be created/opened/edited. Export remains serialized with the queue. Android process death recovers active jobs as paused with durable checkpoints; no claim of continuing after force-stop.
 - Fresh local evidence: all 12 standalone JVM suites, including trim identity/corrupt review/frame validation and persisted PROJECT source/review/restart tests; Kotlin syntax and EN/ID generated-resource references; smoke-wrapper missing-marker negative check. API35 must additionally demonstrate a real editor-origin source window and simultaneous edit of a different native project using the queue worker. Full Android compilation/emulator smoke and physical device/live provider acceptance remain release checks, not inferred from unit results.
+
+## Gemini Live activity timeout follow-up (2026-12-07)
+
+Reported: Sesi audio 0–281 detik: Gemini Live timeout menunggu hasil final
+aktivitas. The existing adapter waits for the authoritative VERBATIM
+`inputTranscription`, not `turnComplete`. A single missing final previously
+discarded the entire current session, including already-finalized activities.
+That behavior is confirmed in the old code; the actual Google-side reason for
+the missing final in the user's recording is not established.
+
+- Wait up to 35 seconds after activityEnd (previously 20), below the session
+  wall-clock cap. Close the stalled socket; do not attach late finals to a
+  different activity.
+- Return and durably checkpoint the validated prefix, then reconnect for
+  exactly the unconfirmed source interval. Retry the same interval once;
+  after another timeout split the failing interval down to smaller activities
+  (half, with a floor of 3 seconds unless already shorter). At most two final
+  retries at a given offset; recover normal session sizing after the repair.
+- Keep rate-gate reservations per actual request, no model switch, no inferred
+  transcript, no assumption that silence/no interim equals success, and no
+  invented word timestamps. Missing-final errors identify the actual pending
+  activity span and whether interim text was received, without logging text
+  or keys. Subsequent manual retry of the same job uses its saved checkpoint.
+- Local regression coverage: real loopback WebSocket drops the final after a
+  confirmed activity or from the first activity; fresh socket retries only
+  pending samples. Bounded split, repeated failure, checkpoint and resume
+  tested. Fresh JVM verification: 15/15 Live, 30/30 provider, 6/6 quota
+  tests. Existing cancellation, connection, PCM and 9-minute cap tests pass. Actual Google API/device acceptance is
+  separate: retry the reported 281-second recording and compare finalized
+  content; do not treat missing final as a successful transcription.

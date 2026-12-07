@@ -25,6 +25,13 @@ import org.json.JSONObject
 
 private class LiveConnectionProblem(message: String): AiProblem(message)
 
+/** A missing final is not an empty transcription. Keep the exact retry range. */
+internal class LiveActivityTimeout(val offset:Long,val samples:Int, interim:Boolean): AiProblem(
+    "Gemini Live timeout menunggu hasil final aktivitas %.2f–%.2f detik (%s)."
+        .format(java.util.Locale.ROOT,offset/16000.0,(offset+samples)/16000.0,
+            if(interim) "ada transkripsi sementara" else "tidak ada transkripsi sementara")
+)
+
 /** The shared Live response type makes offsets optional. Only a finalized
  * manual activity can be mapped to a known source interval without offsets. */
 private fun liveContent(message: JSONObject): JSONObject? {
@@ -43,7 +50,8 @@ private fun liveContent(message: JSONObject): JSONObject? {
  * Un-timed text gets only the actual transmitted turn's range, never per-word
  * interpolations or network arrival timestamps. */
 internal class LiveTurn(private val origin: Double, private val duration: Double, private val streamStart: Double) {
-    private var interimPending = false
+    @Volatile private var interimPending = false
+    fun hasInterim():Boolean = interimPending
     private var finished = false
 
     private fun seconds(final:JSONObject,field:String):Double? {
@@ -93,14 +101,16 @@ internal class LiveTurn(private val origin: Double, private val duration: Double
     }
 }
 
-internal data class LiveSession(val consumed: Int, val words: List<Kata>)
+internal data class LiveSession(val consumed: Int, val words: List<Kata>, val timeout:LiveActivityTimeout?=null)
 
 internal object GeminiLive {
     private const val RATE = 16000
     internal const val MAX_SAMPLES = RATE * 9 * 60
     private const val FRAME = RATE / 10
     private const val SESSION_WALL_MS = 575_000L
-    private const val FINAL_WAIT_MS = 20_000L
+    private const val FINAL_WAIT_MS = 35_000L
+    private const val MAX_FINAL_RETRIES = 2
+    private const val MIN_REPAIR_SAMPLES = RATE * 3
     internal const val TURN_SAMPLES = RATE * 12
     private const val ENDPOINT = "https://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
     private val client by lazy {
@@ -142,8 +152,9 @@ internal object GeminiLive {
         return available
     }
 
-    // Each session is an atomic checkpoint. A disconnected session may be retried,
-    // but a committed session never gets sent again.
+    // Only confirmed source prefixes are committed. On a missing final within
+    // a session, keep the preceding confirmed activities and retry the failed
+    // range on a fresh socket; never count the timeout as silence.
     internal suspend fun windows(route:AiRoute,pcm:File,language:String,resumeDir:File?,progress:(Int)->Unit,
         send:suspend (Long,Int,(Int)->Unit)->LiveSession):List<Kata> {
         require(route.validate(AiTask.TRANSCRIPT).isGeminiLiveTranscribe)
@@ -169,35 +180,67 @@ internal object GeminiLive {
             val percent=(samples*100/total).toInt()
             if(percent!=displayed) { displayed=percent;progress(percent) }
         }
+        var repairEnd=0L
+        var repairChunk=0
+        var timeoutsAtOffset=0
+        suspend fun retryFinal(timeout:LiveActivityTimeout) {
+            require(timeout.offset==offset && timeout.samples in 1..TURN_SAMPLES &&
+                offset+timeout.samples<=total) { "Rentang aktivitas Gemini Live tidak valid." }
+            if(timeoutsAtOffset>=MAX_FINAL_RETRIES) {
+                val saved=if(checkpoint!=null && offset>0) " Checkpoint sampai %.2f detik disimpan."
+                    .format(java.util.Locale.ROOT,offset.toDouble()/RATE) else ""
+                throw AiProblem("${timeout.message}$saved Aktivitas ini belum terkonfirmasi setelah $MAX_FINAL_RETRIES percobaan ulang.")
+            }
+            timeoutsAtOffset++
+            repairEnd=maxOf(repairEnd,offset+timeout.samples)
+            // First reconnect at the same boundary. A second timeout retries
+            // smaller activities; only the failed source interval is affected.
+            repairChunk=if(timeoutsAtOffset==1) timeout.samples
+                else minOf(timeout.samples,maxOf(MIN_REPAIR_SAMPLES,timeout.samples/2))
+            report(offset)
+            currentCoroutineContext()[AiWaitContext]?.update?.invoke(
+                "Gemini Live · coba ulang aktivitas ${offset/RATE}–${(offset+repairChunk)/RATE}s ($timeoutsAtOffset/$MAX_FINAL_RETRIES)")
+            delay(1000)
+        }
         report(offset)
         while(offset<total) {
             currentCoroutineContext().ensureActive()
-            val max=minOf(MAX_SAMPLES,AiRequests.audioChunk(route,MAX_SAMPLES),(total-offset).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+            if(offset>=repairEnd) { repairEnd=0; repairChunk=0 }
+            val max=minOf(MAX_SAMPLES,AiRequests.audioChunk(route,MAX_SAMPLES),(total-offset).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+                if(repairEnd>offset) minOf(repairChunk.toLong(),repairEnd-offset).toInt() else MAX_SAMPLES)
             val count=withContext(Dispatchers.IO){sessionSamples(pcm,offset,max,total)}
+            val begin=offset
             suspend fun once():LiveSession = AiRequests.request(route,AiRequests.audioTokens(count.toLong())) {
-                currentCoroutineContext()[AiWaitContext]?.update?.invoke("Gemini Live · ${offset/RATE}–${(offset+count)/RATE}s")
-                // Report streaming progress, but do not reach the next committed
-                // offset until the server has finalized and timestamp validation passes.
-                send(offset,count) { n -> report(offset+n.coerceIn(0,count-1)) }
+                currentCoroutineContext()[AiWaitContext]?.update?.invoke("Gemini Live · ${begin/RATE}–${(begin+count)/RATE}s")
+                send(begin,count) { n -> report(begin+n.coerceIn(0,count-1)) }
             }
             val session=try {
                 try { once() } catch (e:LiveConnectionProblem) {
-                    report(offset)
+                    report(begin)
                     delay(1000)
                     once() // one bounded reconnect; quota reservations also cover this attempt
                 }
             } catch(e:CancellationException){throw e}
             catch(e:AiQuotaPaused){throw e}
-            catch(e:Exception){throw AiProblem("Sesi audio ${offset/RATE}–${(offset+count)/RATE} detik: ${AiDiagnostics.describe(e)}")}
+            catch(e:LiveActivityTimeout) {
+                retryFinal(e)
+                continue
+            }
+            catch(e:Exception){throw AiProblem("Sesi audio ${begin/RATE}–${(begin+count)/RATE} detik: ${AiDiagnostics.describe(e)}")}
+            val unconfirmed=session.timeout
             if(session.consumed !in 1..count ||
-                !valid(session.words,offset.toDouble()/RATE,(offset+session.consumed).toDouble()/RATE))
-                throw AiProblem("Timestamp ucapan Gemini Live tidak valid pada sesi ${offset/RATE}–${(offset+count)/RATE} detik.")
+                !valid(session.words,begin.toDouble()/RATE,(begin+session.consumed).toDouble()/RATE) ||
+                unconfirmed!=null && (unconfirmed.offset!=begin+session.consumed ||
+                    unconfirmed.samples !in 1..minOf(TURN_SAMPLES,count-session.consumed)))
+                throw AiProblem("Timestamp/rentang ucapan Gemini Live tidak valid pada sesi ${begin/RATE}–${(begin+count)/RATE} detik.")
             result+=session.words
             offset+=session.consumed
             if(checkpoint!=null)withContext(Dispatchers.IO){
                 atomicText(checkpoint,JSONObject().put("version",1).put("offset",offset).put("words",encodeWords(result)).toString())
             }
             report(offset)
+            timeoutsAtOffset=0
+            if(unconfirmed!=null) retryFinal(unconfirmed)
         }
         if(result.isEmpty()) throw AiProblem("Gemini Live tidak mengembalikan ucapan bertimestamp.")
         return result
@@ -231,9 +274,10 @@ internal object GeminiLive {
 
     /** Real WebSocket transport; only the internal loopback test supplies another URL/client. */
     internal suspend fun exchange(request:Request,pcm:File,offset:Long,count:Int,language:String,transport:OkHttpClient,
-        sent:(Int)->Unit,pace:suspend (Long)->Unit={delay(it)},wallBudgetMs:Long=SESSION_WALL_MS):LiveSession {
+        sent:(Int)->Unit,pace:suspend (Long)->Unit={delay(it)},wallBudgetMs:Long=SESSION_WALL_MS,
+        finalWaitMs:Long=FINAL_WAIT_MS):LiveSession {
         require(count in 1..MAX_SAMPLES && offset>=0 && (offset+count)*4<=pcm.length())
-        require(wallBudgetMs in 1..SESSION_WALL_MS)
+        require(wallBudgetMs in 1..SESSION_WALL_MS && finalWaitMs in 1..FINAL_WAIT_MS)
         val openedAt=System.nanoTime()
         val eos=AtomicBoolean(false)
         val activeTurn=AtomicInteger(0)
@@ -264,6 +308,8 @@ internal object GeminiLive {
             }
         })
         var success=false
+        val words=mutableListOf<Kata>()
+        var sourceSent=0
         try {
             fun send(json:JSONObject) {
                 if(!socket.send(json.toString())) throw LiveConnectionProblem("Sesi Gemini Live terputus saat mengirim audio.")
@@ -282,8 +328,6 @@ internal object GeminiLive {
                     true
                 }
                 if(connected!=true)throw LiveConnectionProblem("Gemini Live setup timeout.")
-                val words=mutableListOf<Kata>()
-                var sourceSent=0
                 var audioSent=0
                 var textSize=0
                 while(sourceSent<count) {
@@ -295,7 +339,7 @@ internal object GeminiLive {
                     // confirmed turn boundary instead of entering an activity
                     // that cannot safely finish within the connection limit.
                     val elapsed=(System.nanoTime()-openedAt)/1_000_000L
-                    val needed=(len.toLong()*1000+RATE-1)/RATE+FINAL_WAIT_MS+1000
+                    val needed=(len.toLong()*1000+RATE-1)/RATE+finalWaitMs+1000
                     if(sourceSent>0 && elapsed+needed>=wallBudgetMs) break
                     val audio=withContext(Dispatchers.IO) {
                         val raw=ByteArray(len*4)
@@ -348,8 +392,8 @@ internal object GeminiLive {
                         send(JSONObject().put("realtimeInput",JSONObject().put("activityEnd",JSONObject())))
                         // Google documents the final inputTranscription event for manual
                         // VERBATIM activities. Waiting for turnComplete is incorrect.
-                        withTimeoutOrNull(FINAL_WAIT_MS){receiver.await()}
-                            ?: throw LiveConnectionProblem("Gemini Live timeout menunggu hasil final aktivitas.")
+                        withTimeoutOrNull(finalWaitMs){receiver.await()}
+                            ?: throw LiveActivityTimeout(offset+sourceSent,len,collector.hasInterim())
                     }
                     words+=final
                     textSize+=final.sumOf { it.w.length }
@@ -361,6 +405,11 @@ internal object GeminiLive {
             } } ?: throw LiveConnectionProblem("Sesi Gemini Live melewati batas waktu aman.")
             success=true
             return result
+        } catch (timeout:LiveActivityTimeout) {
+            // Don't keep the stalled socket open: late finals could be assigned
+            // to another activity. Only the already finalized prefix is usable.
+            if(sourceSent==0) throw timeout
+            return LiveSession(sourceSent,words.toList(),timeout)
         } finally {
             events.cancel()
             if(success) { if(!socket.close(1000,null))socket.cancel() } else socket.cancel()

@@ -249,6 +249,127 @@ fun main():Unit=runBlocking {
             peer.get(10,TimeUnit.SECONDS)
         }
         pass("actual WebSocket disconnect retries same uncommitted session once; successful transcript not duplicated")
+
+        // First turn is final, a silent gap is skipped, then the live server
+        // sends only an interim and a generic completion signal. The stalled
+        // connection must close and the retry must start at the failed span.
+        val timeoutDir=dir.resolve("timeout-recovery")
+        ServerSocket(0,2,InetAddress.getByName("127.0.0.1")).use { server ->
+            val peer=pool.submit {
+                repeat(2) { attempt ->
+                    server.accept().use { socket ->
+                        socket.soTimeout=8000
+                        val input=DataInputStream(BufferedInputStream(socket.getInputStream()))
+                        val ws=handshake(input,DataOutputStream(BufferedOutputStream(socket.getOutputStream())))
+                        check(ws.json().has("setup"));ws.send(JSONObject("""{"setupComplete":{}}"""))
+                        fun readTurn(frames:Int) {
+                            check(ws.json().getJSONObject("realtimeInput").has("activityStart"))
+                            repeat(frames) { check(ws.json().getJSONObject("realtimeInput").has("audio")) }
+                            check(ws.json().getJSONObject("realtimeInput").has("activityEnd"))
+                        }
+                        if(attempt==0) {
+                            readTurn(turn/1600)
+                            ws.send(untimed("confirmed before timeout"))
+                            readTurn(20)
+                            ws.send(preview("must not be saved","2s"))
+                            ws.send(complete())
+                            check(input.read()==-1) // abort, not reuse with possible late final
+                        } else {
+                            readTurn(20)
+                            ws.send(untimed("recovered final"))
+                            val (code,bytes)=ws.read();check(code==8);ws.write(8,bytes)
+                        }
+                    }
+                }
+            }
+            val attempts=mutableListOf<Pair<Long,Int>>()
+            val result=GeminiLive.windows(route,multiple,"id",timeoutDir,{}){offset,count,sent->
+                attempts+=offset to count
+                if(attempts.size==2) {
+                    val saved=JSONObject(timeoutDir.listFiles()!!.single().readText())
+                    check(saved.getLong("offset")==2L*turn)
+                    check(decodeWords(saved.getJSONArray("words"))==listOf(Kata("confirmed before timeout",0.0,12.0)))
+                }
+                GeminiLive.exchange(Request.Builder().url("http://127.0.0.1:${server.localPort}/live").build(),
+                    multiple,offset,count,"id",client,sent,pace={delay(1)},finalWaitMs=700)
+            }
+            peer.get(10,TimeUnit.SECONDS)
+            check(attempts==listOf(0L to (2*turn+32000),2L*turn to 32000)) { attempts }
+            check(result==listOf(Kata("confirmed before timeout",0.0,12.0),Kata("recovered final",24.0,26.0))) { result }
+        }
+        pass("real WebSocket missing final: close stalled socket, persist confirmed prefix, retry only failed two seconds")
+        val firstTimeout=dir.resolve("timeout-first-activity")
+        ServerSocket(0,2,InetAddress.getByName("127.0.0.1")).use { server ->
+            val peer=pool.submit {
+                repeat(2) { attempt ->
+                    server.accept().use { socket ->
+                        socket.soTimeout=8000
+                        val input=DataInputStream(BufferedInputStream(socket.getInputStream()))
+                        val ws=handshake(input,DataOutputStream(BufferedOutputStream(socket.getOutputStream())))
+                        check(ws.json().has("setup"));ws.send(JSONObject("""{"setupComplete":{}}"""))
+                        check(ws.json().getJSONObject("realtimeInput").has("activityStart"))
+                        repeat(3) { check(ws.json().getJSONObject("realtimeInput").has("audio")) }
+                        check(ws.json().getJSONObject("realtimeInput").has("activityEnd"))
+                        if(attempt==0) {
+                            ws.send(complete()) // no interim or authoritative final
+                            check(input.read()==-1)
+                        } else {
+                            ws.send(untimed("confirmed after retry"))
+                            val (code,bytes)=ws.read();check(code==8);ws.write(8,bytes)
+                        }
+                    }
+                }
+            }
+            val attempts=mutableListOf<Pair<Long,Int>>()
+            val result=GeminiLive.windows(route,pcm,"id",firstTimeout,{}){offset,count,sent->
+                attempts+=offset to count
+                check(firstTimeout.listFiles().isNullOrEmpty()) // no committed audio before a final
+                GeminiLive.exchange(Request.Builder().url("http://127.0.0.1:${server.localPort}/live").build(),
+                    pcm,offset,count,"id",client,sent,pace={delay(5)},finalWaitMs=700)
+            }
+            peer.get(10,TimeUnit.SECONDS)
+            check(attempts==listOf(0L to 4000,0L to 4000))
+            check(result==listOf(Kata("confirmed after retry",0.0,.25)))
+        }
+        pass("real WebSocket missing first final: no false silence, no checkpoint, reconnect exact beginning")
+
+        val repair=dir.resolve("repair")
+        val repairCalls=mutableListOf<Pair<Long,Int>>()
+        val repaired=GeminiLive.windows(route,multiple,"id",repair,{}) { offset,count,_ ->
+            repairCalls+=offset to count
+            when(repairCalls.size) {
+                1 -> LiveSession(turn,listOf(Kata("prefix",0.0,12.0)),LiveActivityTimeout(turn.toLong(),turn,false))
+                2 -> throw LiveActivityTimeout(offset,count,true)
+                3 -> LiveSession(count,listOf(Kata("repaired one",12.0,18.0)))
+                4 -> LiveSession(count,listOf(Kata("repaired two",18.0,24.0)))
+                else -> LiveSession(count,listOf(Kata("suffix",24.0,26.0)))
+            }
+        }
+        check(repairCalls==listOf(0L to (2*turn+32000),turn.toLong() to turn,turn.toLong() to turn/2,
+            3L*turn/2 to turn/2,2L*turn to 32000)) { repairCalls }
+        check(repaired.map{it.w}==listOf("prefix","repaired one","repaired two","suffix"))
+        pass("repeated final timeout shrinks only failed interval; normal session size resumes after repair")
+
+        val stopped=dir.resolve("persistent-timeout")
+        val stoppedCalls=mutableListOf<Pair<Long,Int>>()
+        val unresolved=runCatching {
+            GeminiLive.windows(route,multiple,"id",stopped,{}){offset,count,_->
+                stoppedCalls+=offset to count
+                if(offset==0L) LiveSession(turn,listOf(Kata("saved prefix",0.0,12.0)),LiveActivityTimeout(turn.toLong(),turn,true))
+                else throw LiveActivityTimeout(offset,count,true)
+            }
+        }.exceptionOrNull()
+        check(unresolved is AiProblem && unresolved.message.orEmpty().contains("12.00–18.00"))
+        check(stoppedCalls==listOf(0L to (2*turn+32000),turn.toLong() to turn,turn.toLong() to turn/2))
+        val saved=JSONObject(stopped.listFiles()!!.single().readText())
+        check(saved.getLong("offset")==turn.toLong())
+        check(decodeWords(saved.getJSONArray("words"))==listOf(Kata("saved prefix",0.0,12.0)))
+        val resumed=GeminiLive.windows(route,multiple,"id",stopped,{}) { offset,count,_ ->
+            check(offset==turn.toLong() && count==turn+32000)
+            LiveSession(count,listOf(Kata("after resume",24.0,26.0)))
+        }
+        check(resumed==listOf(Kata("saved prefix",0.0,12.0),Kata("after resume",24.0,26.0)))
+        pass("persistent timeout stops after bounded retries; checkpoint cannot silently skip pending speech; retry resumes exact offset")
         val cancelServer=ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))
         cancelServer.use {
             val ready=CompletableDeferred<Unit>()
@@ -331,6 +452,6 @@ fun main():Unit=runBlocking {
         client.dispatcher.executorService.shutdownNow();client.connectionPool.evictAll()
         pool.shutdownNow();dir.deleteRecursively()
     }
-    check(tests==11)
-    println("$tests/11 Gemini Live tests passed")
+    check(tests==15)
+    println("$tests/15 Gemini Live tests passed")
 }
