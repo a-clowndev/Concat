@@ -70,3 +70,31 @@ the missing final in the user's recording is not established.
   tests. Existing cancellation, connection, PCM and 9-minute cap tests pass. Actual Google API/device acceptance is
   separate: retry the reported 281-second recording and compare finalized
   content; do not treat missing final as a successful transcription.
+
+## Gemini Live GoAway / transport rollover (2026-12-08 Asia/Jakarta)
+
+Reported: Sesi audio 0–540 detik: Gemini Live meminta sesi ditutup;
+potongan ini belum selesai. The source range describes the requested window,
+not the second when the connection was closed. Google documents GoAway as
+advance notice with a remaining connection lifetime (`timeLeft`):
+https://ai.google.dev/gemini-api/docs/live-session and
+https://ai.google.dev/api/live. The previous adapter threw immediately on
+this notice; the final-timeout recovery did not preserve its confirmed prefix.
+
+- Observe GoAway on the listener, stop starting new activities, and let the
+  current activity finish only within the remaining safe connection time.
+  A missing/invalid deadline is treated conservatively. Close the old socket
+  before reconnecting.
+- On notice expiry, abrupt transport closure, or wall-budget exhaustion,
+  retain only previously accepted finals and exact digital silence; validate
+  and save that prefix and reconnect at its exact end. No interim text,
+  fabricated timestamps, model fallback, or skipping unfinished audio.
+  Zero-progress transport failures still receive only one automatic reconnect.
+  Existing final-timeout split/retry and quota-pause behavior remains intact.
+- Fresh JVM evidence: 19/19 Live tests (four new real loopback WebSocket
+  GoAway/closure regressions), 30/30 provider tests, 6/6 quota tests.
+  The last successful APK workflow observed before this commit was #33
+  (`acc487df`); the timeout fix `496b854` had no recorded workflow run.
+  Verify the exact new commit's workflow independently. Actual Google Live
+  behavior on the reported recording and physical Android device has not
+  been verified.

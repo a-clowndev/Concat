@@ -250,6 +250,136 @@ fun main():Unit=runBlocking {
         }
         pass("actual WebSocket disconnect retries same uncommitted session once; successful transcript not duplicated")
 
+        // Exercise Google-style GoAway over real WebSockets, not a synthetic
+        // LiveSession result. The same 26s file contains 12s speech, 12s
+        // exact digital silence, and 2s speech.
+        fun goAway(time:String?)=JSONObject().put("goAway",JSONObject().apply {
+            if(time!=null)put("timeLeft",time)
+        })
+        fun WsPeer.activity(frames:Int) {
+            check(json().getJSONObject("realtimeInput").has("activityStart"))
+            repeat(frames) { check(json().getJSONObject("realtimeInput").has("audio")) }
+            check(json().getJSONObject("realtimeInput").has("activityEnd"))
+        }
+        fun WsPeer.ackClose() {
+            val (code,bytes)=read();check(code==8);write(8,bytes)
+        }
+        val noticeDir=dir.resolve("goaway-final")
+        ServerSocket(0,2,InetAddress.getByName("127.0.0.1")).use { server ->
+            val peer=pool.submit {
+                repeat(2) { attempt ->
+                    server.accept().use { socket ->
+                        socket.soTimeout=8000
+                        val ws=handshake(DataInputStream(BufferedInputStream(socket.getInputStream())),
+                            DataOutputStream(BufferedOutputStream(socket.getOutputStream())))
+                        check(ws.json().has("setup"));ws.send(JSONObject("""{"setupComplete":{}}"""))
+                        if(attempt==0) {
+                            ws.activity(turn/1600)
+                            // Advance notice before the authoritative final.
+                            ws.send(goAway("3.5s"))
+                            Thread.sleep(80)
+                            ws.send(untimed("final after notice"))
+                        } else {
+                            ws.activity(20)
+                            ws.send(untimed("next connection"))
+                        }
+                        ws.ackClose() // no new activity on the warned socket
+                    }
+                }
+            }
+            val attempted=mutableListOf<Pair<Long,Int>>()
+            val words=GeminiLive.windows(route,multiple,"id",noticeDir,{}){offset,count,sent->
+                attempted+=offset to count
+                if(attempted.size==2) {
+                    val saved=JSONObject(noticeDir.listFiles()!!.single().readText())
+                    check(saved.getLong("offset")==turn.toLong())
+                    check(decodeWords(saved.getJSONArray("words"))==listOf(Kata("final after notice",0.0,12.0)))
+                }
+                GeminiLive.exchange(Request.Builder().url("http://127.0.0.1:${server.localPort}/live").build(),
+                    multiple,offset,count,"id",client,sent,pace={delay(1)})
+            }
+            peer.get(10,TimeUnit.SECONDS)
+            check(attempted==listOf(0L to (2*turn+32000),turn.toLong() to (turn+32000))) { attempted }
+            check(words==listOf(Kata("final after notice",0.0,12.0),Kata("next connection",24.0,26.0))) { words }
+        }
+        pass("real WebSocket GoAway with timeLeft: drain current final, close normally, checkpoint and continue")
+
+        for(disconnect in listOf(false,true)) {
+            val rolloverDir=dir.resolve(if(disconnect) "abrupt-close-prefix" else "goaway-expired")
+            ServerSocket(0,2,InetAddress.getByName("127.0.0.1")).use { server ->
+                val peer=pool.submit {
+                    repeat(2) { attempt ->
+                        server.accept().use { socket ->
+                            socket.soTimeout=8000
+                            val input=DataInputStream(BufferedInputStream(socket.getInputStream()))
+                            val ws=handshake(input,DataOutputStream(BufferedOutputStream(socket.getOutputStream())))
+                            check(ws.json().has("setup"));ws.send(JSONObject("""{"setupComplete":{}}"""))
+                            if(attempt==0) {
+                                ws.activity(turn/1600)
+                                ws.send(untimed("first finalized"))
+                                ws.activity(20)
+                                ws.send(preview("not authoritative","2s"))
+                                if(disconnect) {
+                                    ws.write(8,ByteBuffer.allocate(2).putShort(1011.toShort()).array())
+                                } else {
+                                    ws.send(goAway("0.45s"))
+                                    check(input.read()==-1) // no late-final reuse
+                                }
+                            } else {
+                                ws.activity(20)
+                                ws.send(untimed("retried exactly"))
+                                ws.ackClose()
+                            }
+                        }
+                    }
+                }
+                val attempted=mutableListOf<Pair<Long,Int>>()
+                val words=GeminiLive.windows(route,multiple,"id",rolloverDir,{}){offset,count,sent->
+                    attempted+=offset to count
+                    if(attempted.size==2) {
+                        val saved=JSONObject(rolloverDir.listFiles()!!.single().readText())
+                        check(saved.getLong("offset")==2L*turn)
+                        check(decodeWords(saved.getJSONArray("words"))==listOf(Kata("first finalized",0.0,12.0)))
+                    }
+                    GeminiLive.exchange(Request.Builder().url("http://127.0.0.1:${server.localPort}/live").build(),
+                        multiple,offset,count,"id",client,sent,pace={delay(1)},finalWaitMs=2000)
+                }
+                peer.get(10,TimeUnit.SECONDS)
+                check(attempted==listOf(0L to (2*turn+32000),2L*turn to 32000)) { attempted }
+                check(words==listOf(Kata("first finalized",0.0,12.0),Kata("retried exactly",24.0,26.0))) { words }
+            }
+            pass(if(disconnect) "real WebSocket abrupt close retains confirmed prefix and replays only unfinished activity"
+                else "real WebSocket GoAway deadline expires: no interim salvation, exact prefix checkpoint and fresh connection")
+        }
+
+        val noProgress=dir.resolve("goaway-before-setup")
+        ServerSocket(0,2,InetAddress.getByName("127.0.0.1")).use { server ->
+            val peer=pool.submit {
+                repeat(2) {
+                    server.accept().use { socket ->
+                        socket.soTimeout=8000
+                        val input=DataInputStream(BufferedInputStream(socket.getInputStream()))
+                        val ws=handshake(input,DataOutputStream(BufferedOutputStream(socket.getOutputStream())))
+                        check(ws.json().has("setup"))
+                        ws.send(goAway(null)) // unknown deadline: close conservatively
+                        check(input.read()==-1)
+                    }
+                }
+            }
+            var attempts=0
+            val error=runCatching {
+                GeminiLive.windows(route,pcm,"id",noProgress,{}){offset,count,sent->
+                    attempts++
+                    check(offset==0L && count==4000)
+                    GeminiLive.exchange(Request.Builder().url("http://127.0.0.1:${server.localPort}/live").build(),
+                        pcm,offset,count,"id",client,sent,pace={delay(5)})
+                }
+            }.exceptionOrNull()
+            peer.get(10,TimeUnit.SECONDS)
+            check(attempts==2 && error is AiProblem && noProgress.listFiles().isNullOrEmpty())
+        }
+        pass("GoAway before setup with no progress: bounded reconnect, no fake checkpoint or infinite loop")
+
         // First turn is final, a silent gap is skipped, then the live server
         // sends only an interim and a generic completion signal. The stalled
         // connection must close and the retry must start at the failed span.
@@ -452,6 +582,6 @@ fun main():Unit=runBlocking {
         client.dispatcher.executorService.shutdownNow();client.connectionPool.evictAll()
         pool.shutdownNow();dir.deleteRecursively()
     }
-    check(tests==15)
-    println("$tests/15 Gemini Live tests passed")
+    check(tests==19)
+    println("$tests/19 Gemini Live tests passed")
 }

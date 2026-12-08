@@ -11,6 +11,7 @@ import java.util.Base64
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -23,7 +24,10 @@ import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 
-private class LiveConnectionProblem(message: String): AiProblem(message)
+private open class LiveConnectionProblem(message: String): AiProblem(message)
+// Unlike an ambiguous transcription/protocol failure, a closed transport
+// cannot invalidate earlier activities whose final results were accepted.
+private class LiveTransportProblem(message: String): LiveConnectionProblem(message)
 
 /** A missing final is not an empty transcription. Keep the exact retry range. */
 internal class LiveActivityTimeout(val offset:Long,val samples:Int, interim:Boolean): AiProblem(
@@ -39,7 +43,6 @@ private fun liveContent(message: JSONObject): JSONObject? {
         val status = it.optInt("code", 400).coerceIn(400,599)
         throw AiDiagnostics.http(status,message.toString())
     }
-    if (message.has("goAway")) throw LiveConnectionProblem("Gemini Live meminta sesi ditutup; potongan ini belum selesai.")
     val content = message.optJSONObject("serverContent") ?: return null
     if (content.optBoolean("interrupted")) throw LiveConnectionProblem("Sesi Gemini Live terinterupsi sebelum selesai.")
     return content
@@ -109,6 +112,8 @@ internal object GeminiLive {
     private const val FRAME = RATE / 10
     private const val SESSION_WALL_MS = 575_000L
     private const val FINAL_WAIT_MS = 35_000L
+    private const val GO_AWAY_MARGIN_MS = 250L
+    private const val CLOSE_WAIT_MS = 1000L
     private const val MAX_FINAL_RETRIES = 2
     private const val MIN_REPAIR_SAMPLES = RATE * 3
     internal const val TURN_SAMPLES = RATE * 12
@@ -279,17 +284,41 @@ internal object GeminiLive {
         require(count in 1..MAX_SAMPLES && offset>=0 && (offset+count)*4<=pcm.length())
         require(wallBudgetMs in 1..SESSION_WALL_MS && finalWaitMs in 1..FINAL_WAIT_MS)
         val openedAt=System.nanoTime()
+        fun elapsedMs()=(System.nanoTime()-openedAt)/1_000_000L
         val eos=AtomicBoolean(false)
         val activeTurn=AtomicInteger(0)
         val events=Channel<Event>(128)
+        val closed=CompletableDeferred<Unit>()
+        // GoAway is an advance notice, not an error or transcript. Record
+        // it on the listener thread so no new turn starts after we see it.
+        val goAwayDeadline=AtomicLong(Long.MAX_VALUE)
+        fun noticeReceived()=goAwayDeadline.get()!=Long.MAX_VALUE
+        fun timeLeftMs()=goAwayDeadline.get()-elapsedMs()
+        fun goAwayProblem()=LiveTransportProblem("Gemini Live meminta sesi ditutup sebelum aktivitas terkonfirmasi.")
+        fun recordGoAway(json:JSONObject) {
+            if(!json.has("goAway")) return
+            val duration=(json.optJSONObject("goAway")?.opt("timeLeft") as? String)
+                ?.takeIf { it.matches(Regex("[0-9]+(\\.[0-9]{1,9})?s")) }
+                ?.dropLast(1)?.toDoubleOrNull()?.takeIf { it.isFinite() }
+            val ms=duration?.let { (it*1000).coerceIn(0.0,SESSION_WALL_MS.toDouble()).toLong() } ?: 0L
+            val deadline=elapsedMs()+(ms-GO_AWAY_MARGIN_MS).coerceAtLeast(0L)
+            goAwayDeadline.accumulateAndGet(deadline,::minOf)
+        }
+        suspend fun receiveEvent():Event {
+            if(!noticeReceived()) return events.receive()
+            val remaining=timeLeftMs()
+            if(remaining<=0)throw goAwayProblem()
+            return withTimeoutOrNull(remaining){events.receive()} ?: throw goAwayProblem()
+        }
         fun fail(e:AiProblem) { events.close(e) }
         val socket=transport.newWebSocket(request,object:WebSocketListener(){
             override fun onOpen(webSocket:WebSocket,response:Response) {
-                if(!webSocket.send(setup(language))) fail(LiveConnectionProblem("Gemini Live gagal mengirim konfigurasi."))
+                if(!webSocket.send(setup(language))) fail(LiveTransportProblem("Gemini Live gagal mengirim konfigurasi."))
             }
             private fun message(webSocket:WebSocket,text:String) {
                 if(text.length>256*1024) { fail(AiProblem("Respons Gemini Live terlalu besar."));webSocket.cancel();return }
                 val json=try{JSONObject(text)}catch(_:Exception){fail(AiProblem("Respons Gemini Live bukan JSON valid."));webSocket.cancel();return}
+                recordGoAway(json)
                 if(!events.trySend(Event(json,activeTurn.get(),eos.get())).isSuccess) { fail(AiProblem("Antrean respons Gemini Live penuh."));webSocket.cancel() }
             }
             override fun onMessage(webSocket:WebSocket,text:String)=message(webSocket,text)
@@ -298,13 +327,17 @@ internal object GeminiLive {
                 else message(webSocket,bytes.utf8())
             }
             override fun onClosing(webSocket:WebSocket,code:Int,reason:String) {
-                if(!events.trySend(Event(null,activeTurn.get(),eos.get(),code)).isSuccess) fail(LiveConnectionProblem("Koneksi Gemini Live ditutup."))
+                if(!events.trySend(Event(null,activeTurn.get(),eos.get(),code)).isSuccess) fail(LiveTransportProblem("Koneksi Gemini Live ditutup."))
                 webSocket.close(if(code==1005)1000 else code,null)
+            }
+            override fun onClosed(webSocket:WebSocket,code:Int,reason:String) {
+                closed.complete(Unit)
             }
             override fun onFailure(webSocket:WebSocket,t:Throwable,response:Response?) {
                 fail(if(response!=null) AiDiagnostics.http(response.code,"",response.header("Retry-After"))
-                    else LiveConnectionProblem("Koneksi Gemini Live gagal atau terputus."))
+                    else LiveTransportProblem("Koneksi Gemini Live gagal atau terputus."))
                 response?.body?.close()
+                closed.complete(Unit)
             }
         })
         var success=false
@@ -312,33 +345,38 @@ internal object GeminiLive {
         var sourceSent=0
         try {
             fun send(json:JSONObject) {
-                if(!socket.send(json.toString())) throw LiveConnectionProblem("Sesi Gemini Live terputus saat mengirim audio.")
+                if(!socket.send(json.toString())) throw LiveTransportProblem("Sesi Gemini Live terputus saat mengirim audio.")
             }
             val result=withTimeoutOrNull(wallBudgetMs) { coroutineScope {
                 val connected=withTimeoutOrNull(15_000L) {
                     var ready=false
                     while(!ready) {
-                        val event=events.receive()
-                        if(event.closeCode!=null) throw LiveConnectionProblem("Gemini Live menutup koneksi sebelum setup.")
+                        val event=receiveEvent()
+                        if(event.closeCode!=null) throw LiveTransportProblem("Gemini Live menutup koneksi sebelum setup.")
                         val json=checkNotNull(event.json)
                         if(liveContent(json)?.has("inputTranscription")==true)
                             throw LiveConnectionProblem("Gemini Live mengirim hasil sebelum aktivitas audio.")
                         ready=json.has("setupComplete")
+                        if(!ready && noticeReceived())throw goAwayProblem()
                     }
                     true
                 }
-                if(connected!=true)throw LiveConnectionProblem("Gemini Live setup timeout.")
+                if(connected!=true)throw LiveTransportProblem("Gemini Live setup timeout.")
                 var audioSent=0
                 var textSize=0
                 while(sourceSent<count) {
                     currentCoroutineContext().ensureActive()
+                    if(noticeReceived()) {
+                        if(sourceSent==0)throw goAwayProblem()
+                        break
+                    }
                     val len=withContext(Dispatchers.IO) {
                         sessionSamples(pcm,offset+sourceSent,minOf(TURN_SAMPLES,count-sourceSent),offset+count)
                     }
                     // VAD finalization costs additional wall time. Close at a
                     // confirmed turn boundary instead of entering an activity
                     // that cannot safely finish within the connection limit.
-                    val elapsed=(System.nanoTime()-openedAt)/1_000_000L
+                    val elapsed=elapsedMs()
                     val needed=(len.toLong()*1000+RATE-1)/RATE+finalWaitMs+1000
                     if(sourceSent>0 && elapsed+needed>=wallBudgetMs) break
                     val audio=withContext(Dispatchers.IO) {
@@ -353,6 +391,12 @@ internal object GeminiLive {
                         sent(sourceSent)
                         continue
                     }
+                    // The notice may have arrived while loading PCM. Close
+                    // at the last confirmed boundary, without starting audio.
+                    if(noticeReceived()) {
+                        if(sourceSent==0)throw goAwayProblem()
+                        break
+                    }
                     eos.set(false)
                     val turn=activeTurn.incrementAndGet()
                     val collector=LiveTurn((offset+sourceSent).toDouble()/RATE,len.toDouble()/RATE,audioSent.toDouble()/RATE)
@@ -360,9 +404,9 @@ internal object GeminiLive {
                         val receiver=async {
                             var answer:List<Kata>?=null
                             while(answer==null) {
-                                val event=events.receive()
+                                val event=receiveEvent()
                                 if(event.closeCode!=null)
-                                    throw LiveConnectionProblem("Gemini Live menutup sesi sebelum aktivitas selesai (kode ${event.closeCode}).")
+                                    throw LiveTransportProblem("Gemini Live menutup sesi sebelum aktivitas selesai (kode ${event.closeCode}).")
                                 val json=checkNotNull(event.json)
                                 val content=liveContent(json)
                                 if(event.turn!=turn) {
@@ -377,17 +421,22 @@ internal object GeminiLive {
                         val streamStart=System.nanoTime()
                         while(n<len) {
                             currentCoroutineContext().ensureActive()
+                            // If the remaining notice time cannot even carry
+                            // the remaining PCM, replay only this activity.
+                            if(noticeReceived() && timeLeftMs()<(len-n).toLong()*1000/RATE)
+                                throw goAwayProblem()
                             val frame=minOf(FRAME,len-n)
                             val packet=JSONObject().put("mimeType","audio/pcm;rate=16000")
                                 .put("data",Base64.getEncoder().encodeToString(audio.copyOfRange(n*2,(n+frame)*2)))
                             send(JSONObject().put("realtimeInput",JSONObject().put("audio",packet)))
                             n+=frame
                             sent(sourceSent+n)
-                            if(socket.queueSize()>256*1024L) throw LiveConnectionProblem("Jaringan Gemini Live tidak dapat mengikuti streaming audio.")
+                            if(socket.queueSize()>256*1024L) throw LiveTransportProblem("Jaringan Gemini Live tidak dapat mengikuti streaming audio.")
                             val target=streamStart+n.toLong()*1_000_000_000L/RATE
                             val remaining=(target-System.nanoTime()+999_999L)/1_000_000L
                             pace(remaining.coerceIn(0L,100L))
                         }
+                        if(noticeReceived() && timeLeftMs()<=0)throw goAwayProblem()
                         eos.set(true)
                         send(JSONObject().put("realtimeInput",JSONObject().put("activityEnd",JSONObject())))
                         // Google documents the final inputTranscription event for manual
@@ -402,7 +451,7 @@ internal object GeminiLive {
                     sourceSent+=len
                 }
                 LiveSession(sourceSent,words)
-            } } ?: throw LiveConnectionProblem("Sesi Gemini Live melewati batas waktu aman.")
+            } } ?: throw LiveTransportProblem("Sesi Gemini Live melewati batas waktu aman.")
             success=true
             return result
         } catch (timeout:LiveActivityTimeout) {
@@ -410,9 +459,22 @@ internal object GeminiLive {
             // to another activity. Only the already finalized prefix is usable.
             if(sourceSent==0) throw timeout
             return LiveSession(sourceSent,words.toList(),timeout)
+        } catch (transport:LiveTransportProblem) {
+            // Rollover/abrupt close: retain only final-confirmed samples and
+            // exact digital silence. The next socket resumes at this offset.
+            // A failure before any progress still uses the bounded reconnect.
+            if(sourceSent==0)throw transport
+            return LiveSession(sourceSent,words.toList())
         } finally {
             events.cancel()
-            if(success) { if(!socket.close(1000,null))socket.cancel() } else socket.cancel()
+            // Don't overlap old/new provider sessions. Allow a bounded close
+            // handshake on normal rollover; force-close a stalled connection.
+            try {
+                if(success && socket.close(1000,null)) {
+                    val wait=if(noticeReceived())minOf(CLOSE_WAIT_MS,timeLeftMs().coerceAtLeast(1L)) else CLOSE_WAIT_MS
+                    withTimeoutOrNull(wait){closed.await()}
+                }
+            } finally { socket.cancel() }
         }
     }
 }
