@@ -13,6 +13,11 @@ fun main() {
     check(runCatching { first.withTrim(MomentTrim(0.0, 15.0)) }.isFailure)
     check(runCatching { planMomentAppend(source, 30.0, 100.0, listOf(first, first), emptyMap()) }.isFailure)
     check(runCatching { planMomentAppend(source, 30.0, 100.0, listOf(first), mapOf(first.id to MomentTrim(3.0, 3.001))) }.isFailure)
+    val overlap = mapOf(first.id to MomentTrim(3.0, 45.0))
+    check(runCatching { planMomentAppend(source, 30.0, 0.0, listOf(first, second), overlap) }.isFailure)
+    val independent = listOf(first, second).map { planSeparateMoment(source, 30.0, it, overlap[it.id]) }
+    check(independent.map { it.sourceStart to it.duration } == listOf(8.0 to 42.0, 45.0 to 21.0))
+    check(independent.all { it.timelineStart == 0.0 })
     val preview = momentPreviewRange(source, first, trim, 30.0, 10.0)
     check(kotlin.math.abs(preview.first - 13.0) < 1e-6 && kotlin.math.abs(preview.second - (25 - 1.0/30)) < 1e-6)
     // Independent playback references the source window, not its position in a timeline.
@@ -86,6 +91,12 @@ fun main() {
         val batch = enhanced.copy(batch = pending, outputs = enhanced.outputs.map { it.copy(config = options.fingerprint()) })
         store.save(batch.copy(running = true))
         check(store.load() == batch)
+        val partial = batch.copy(needsRanking = true,
+            batch = pending.record(first.id, null).record(second.id, "Output storage unavailable"),
+            outputs = batch.outputs.map { it.copy(publishedSettings = "720:30:Higher") })
+        store.save(partial)
+        check(store.load() == partial)
+        check(requireNotNull(store.load().batch).record(second.id, null).completed == setOf(first.id, second.id))
         val automatic = enhanced.copy(automatic = AutomaticPipeline(45.0, 6))
         store.save(automatic)
         check(store.load() == automatic)
@@ -192,6 +203,13 @@ fun main() {
         check(legacy.load().assetFile() == copy)
         check(independent.load().candidates == enhanced.candidates)
         check(independent.load().analysisId == legacy.load().analysisId)
+        val beforeRetry = relocated.copy(trims = mapOf(first.id to trim), drafts = mapOf(first.id to draft))
+        AutoClipReviewStore.archiveDrafts(dir, beforeRetry)
+        AutoClipReviewStore.archiveDrafts(dir, beforeRetry)
+        val recoveredDrafts = AutoClipReviewStore.all(dir).map { it.load() }.single { it.archivedDrafts }
+        check(recoveredDrafts.analysisId != relocated.analysisId && recoveredDrafts.assetFile() == copy)
+        check(recoveredDrafts.trims == beforeRetry.trims && recoveredDrafts.drafts == beforeRetry.drafts)
+        check(recoveredDrafts.outputs.isEmpty() && independent.load() == relocated)
         legacy.save(AutoClipState())
         check(legacy.load().source == null && independent.load().candidates == enhanced.candidates)
         check(independent.load().appendable(listOf(first, second), setOf("clip0")) == listOf(second))

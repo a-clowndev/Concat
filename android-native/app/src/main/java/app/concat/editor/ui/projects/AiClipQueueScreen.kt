@@ -574,7 +574,10 @@ private fun QueueJobCard(job: ClipQueueJob, queue: AiClipQueueManager, onOpen: (
             Text(job.error, color = ConcatColors.warn)
             TextButton(onClick = { clipboard.setText(AnnotatedString(job.error)) }) { Text(stringResource(R.string.phoneAiClip_copyError)) }
         }
-        if (!readOnly && showReviewActions && job.status in setOf(ClipJobStatus.REVIEW, ClipJobStatus.COMPLETE)) {
+        val reviewAvailable = job.status in setOf(ClipJobStatus.REVIEW, ClipJobStatus.COMPLETE) ||
+            (job.project.isNotBlank() && (job.phase == ClipJobPhase.RENDER || job.step == ClipJobStep.EXPORT) &&
+                job.status in setOf(ClipJobStatus.FAILED, ClipJobStatus.PAUSED, ClipJobStatus.CANCELLED))
+        if (!readOnly && showReviewActions && reviewAvailable) {
             Button(onClick = { onOpen(job.project, job.reviewId.takeIf { it.isNotBlank() }?.let { "review:$it" } ?: "review") }, modifier = Modifier.fillMaxWidth()) { Text("Review moments") }
         }
         if (!readOnly) FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -633,6 +636,7 @@ private fun AnalysisHistory(jobs: List<ClipQueueJob>, onOpen: (String, String?) 
             Column(Modifier.fillMaxWidth().background(ConcatColors.raised, RoundedCornerShape(12.dp)).padding(12.dp)) {
                 Text(record.assetFile()?.name.orEmpty(), style = ConcatType.heading, color = ConcatColors.fg)
                 Text("${record.candidates.size} moments · ${record.outputs.size} projects", color = ConcatColors.fgMuted)
+                if (record.archivedDrafts) Text(stringResource(R.string.phoneAiReview_priorDrafts), color = ConcatColors.fgMuted)
                 if (record.assetFile()?.isFile != true) Text("Original media offline", color = ConcatColors.warn)
                 val archived = File(app.filesDir, "auto-clip-analyses/${record.analysisId}.properties").isFile
                 Button(enabled = !app.clipQueue.isLocked(record.originProject),

@@ -332,7 +332,47 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         runTranscription()
     }
 
-    private suspend fun startNative(snapshot: AutoClipState, source: AutoClipSource) {
+    /** Decode the saved source window even if its original timeline item is gone. */
+    private suspend fun <T> withAnalysisClip(source: AutoClipSource, file: File,
+        action: suspend (project: String, clipId: String) -> T): T {
+        val original = File(source.path).let { if (it.isAbsolute) it else File(path, it.path) }
+        val originalView = try { api.get(path) }
+        catch (e: ApiException) { if (e.code == "notOpen") null else throw e }
+        if (originalView != null && source.matches(originalView) && original.canonicalFile == file.canonicalFile) {
+            return action(path, source.clip)
+        }
+        return withContext(Dispatchers.IO) {
+            val root = java.nio.file.Files.createTempDirectory(app.cacheDir.toPath(), "ai-clip-analysis-").toFile()
+            val project = File(root, "Analysis").absolutePath
+            try {
+                val format = sourceVideoFormat(api.request(JSONObject().put("method", "media.probe")
+                    .put("path", file.absolutePath)) as JSONObject)
+                api.createTemporaryProject(root, "Analysis", format.width, format.height, format.rateNum, format.rateDen)
+                val imported = api.import(project, file.absolutePath)
+                val media = imported.createdId ?: error("Could not import the saved analysis source.")
+                val view = api.apply(project, JSONObject().put("op", "addMomentRanges").put("mediaId", media)
+                    .put("trackId", imported.tracks.first().id).put("start", 0.0)
+                    .put("ranges", JSONArray().put(JSONArray().put(source.offset).put(source.length))))
+                val clip = view.clips.single { it.mediaId == media && it.kind == ClipKind.Video }
+                check(kotlin.math.abs(clip.sourceStart - source.offset) <= 0.00005 &&
+                    kotlin.math.abs(clip.duration - source.length) <= 0.00005) { "Could not restore the exact analysis window." }
+                action(project, clip.id)
+            } finally {
+                withContext(NonCancellable) {
+                    val closed = try {
+                        api.close(project, save = false)
+                        true
+                    } catch (e: ApiException) {
+                        if (e.code != "notOpen") android.util.Log.w("AutoClip", "Analysis project close failed", e)
+                        e.code == "notOpen"
+                    }
+                    if (closed) root.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    private suspend fun startNative(snapshot: AutoClipState, source: AutoClipSource, file: File) {
         val wantedLanguage = snapshot.language.takeUnless { it == "auto" }
         val available = requireNotNull(api.models().transcribers.firstOrNull { it.id == snapshot.speechModel && it.downloaded }) {
             "Download a local speech model or configure remote ASR."
@@ -340,8 +380,6 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         require(available.supportsAutoClipLanguage(wantedLanguage)) {
             "This speech model is English-only. Start a new analysis and choose a multilingual model for Bahasa Indonesia or Auto."
         }
-        check(source.matches(api.get(path))) { "Source changed. Select it again." }
-        val file = File(source.path).let { if (it.isAbsolute) it else File(path, source.path) }
         state.update { it.copy(stage = "Checking local transcript cache") }
         val key = withContext(Dispatchers.IO) { app.transcriptCache.key(file, source, snapshot.speechModel, snapshot.language) }
         localCacheKey = key
@@ -356,13 +394,15 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         tracker.expect()
         startSpeechMetrics()
         withContext(NonCancellable) {
-            tracker.start(api.captionsTranscribe(path, source.clip, snapshot.speechModel,
-                snapshot.language.takeUnless { it == "auto" }))
+            val job = withAnalysisClip(source, file) { project, clipId ->
+                api.captionsTranscribe(project, clipId, snapshot.speechModel, wantedLanguage)
+            }
+            tracker.start(job)
         }
     }
 
     /** The same source stream/window as native Whisper, not an arbitrary media upload. */
-    private suspend fun remoteAudio(source: AutoClipSource, snapshot: AutoClipState,
+    private suspend fun remoteAudio(source: AutoClipSource, snapshot: AutoClipState, file: File,
         plan: app.concat.editor.ai.providers.AiPlan): app.concat.editor.ai.providers.AiResult<List<SpeechLine>> {
         require(source.length <= 3600.0) { "Remote ASR supports up to one hour per source clip." }
         val work = withContext(Dispatchers.IO) {
@@ -373,7 +413,6 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         val resume = File(remoteRoot, snapshot.resumeToken)
         try {
             val pcm = withContext(Dispatchers.IO) {
-                val file = File(source.path).let { if (it.isAbsolute) it else File(path, source.path) }
                 val key = app.transcriptCache.key(file, source, "pcm-f32-16000-v1", "")
                 pcmRoot.mkdirs()
                 val cached = File(pcmRoot, "$key.pcm")
@@ -393,17 +432,19 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                     }
                 check(pcmRoot.usableSpace > expected + 16L * 1024 * 1024) { "Not enough storage for decoded audio." }
                 try {
-                    partial.outputStream().buffered().use { output ->
-                        var from = 0.0
-                        while (from < source.length - 0.00001) {
-                            currentCoroutineContext().ensureActive()
-                            check(source.matches(api.get(path))) { "Source changed during audio decode." }
-                            val count = minOf(60.0, source.length - from)
-                            api.captionsAudioChunk(path, source.clip, from, count, chunk.absolutePath)
-                            check(chunk.length() == kotlin.math.round(count * 16000).toLong() * 4) { "Incomplete decoded audio window." }
-                            chunk.inputStream().use { it.copyTo(output) }
-                            from += count
-                            state.update { it.copy(stage = "Decoding source audio", progress = (from / source.length).toFloat()) }
+                    withAnalysisClip(source, file) { project, clipId ->
+                        partial.outputStream().buffered().use { output ->
+                            val totalSamples = kotlin.math.round(source.length * 16000).toLong()
+                            var from = 0L
+                            while (from < totalSamples) {
+                                currentCoroutineContext().ensureActive()
+                                val count = minOf(60L * 16000, totalSamples - from)
+                                api.captionsAudioChunk(project, clipId, from / 16000.0, count / 16000.0, chunk.absolutePath)
+                                check(chunk.length() == count * 4) { "Incomplete decoded audio window." }
+                                chunk.inputStream().use { it.copyTo(output) }
+                                from += count
+                                state.update { it.copy(stage = "Decoding source audio", progress = from.toFloat() / totalSamples) }
+                            }
                         }
                     }
                     check(partial.length() == expected) { "Incomplete decoded audio." }
@@ -435,18 +476,17 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         val source = snapshot.source ?: return
         remoteJob = viewModelScope.launch {
             try {
-                check(source.matches(api.get(path))) { "Source changed. Select it again." }
-                verifiedAsset()
+                val file = verifiedAsset()
                 checkpoint()
                 val plan = snapshot.transcriptPlanJson.takeIf { it.isNotBlank() }?.let { AiPlan.fromJson(it) } ?: ai.plan(AiTask.TRANSCRIPT)
-                if (!plan.remote) { startNative(snapshot, source); return@launch }
-                val result = try { remoteAudio(source, snapshot, plan) }
+                if (!plan.remote) { startNative(snapshot, source, file); return@launch }
+                val result = try { remoteAudio(source, snapshot, file, plan) }
                 catch (e: CancellationException) { throw e }
                 catch (e: AiQuotaPaused) { throw e }
                 catch (e: Exception) {
                     if (!plan.fallbackLocal) throw e
                     state.update { it.copy(stage = "Local fallback") }
-                    startNative(snapshot, source)
+                    startNative(snapshot, source, file)
                     return@launch
                 }
                 val provider = result.source + when {
@@ -517,27 +557,29 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                         java.nio.file.Files.createTempDirectory(workRoot.toPath(), "speaker-").toFile()
                     }
                     try {
-                        val spans = LocalSpeakerDiarization.analyze(File(app.filesDir,"speaker-models"),
-                            File(work,"window.pcm"),source.length,options.maxSpeakers,decode = { start, length, output ->
-                                // captionsAudioChunk is bounded to 60 seconds. Assemble a
-                                // larger inference window without estimating sample positions.
-                                val samples = kotlin.math.round(length*16000).toLong()
-                                val startSample = kotlin.math.round(start*16000).toLong()
-                                val chunk = File(work,"audio.pcm")
-                                output.outputStream().buffered().use { out ->
-                                    var at = 0L
-                                    while(at < samples) {
-                                        currentCoroutineContext().ensureActive()
-                                        check(source.matches(api.get(path))) { "Source changed during speaker analysis." }
-                                        val n = minOf(60L*16000,samples-at)
-                                        api.captionsAudioChunk(path,source.clip,(startSample+at).toDouble()/16000,
-                                            n.toDouble()/16000,chunk.absolutePath)
-                                        check(chunk.length()==n*4) { "Incomplete audio for speaker analysis." }
-                                        chunk.inputStream().use { it.copyTo(out) }
-                                        at += n
+                        val file = verifiedAsset()
+                        val spans = withAnalysisClip(source, file) { project, clipId ->
+                            LocalSpeakerDiarization.analyze(File(app.filesDir,"speaker-models"),
+                                File(work,"window.pcm"),source.length,options.maxSpeakers,decode = { start, length, output ->
+                                    // captionsAudioChunk is bounded to 60 seconds. Assemble a
+                                    // larger inference window without estimating sample positions.
+                                    val samples = kotlin.math.round(length*16000).toLong()
+                                    val startSample = kotlin.math.round(start*16000).toLong()
+                                    val chunk = File(work,"audio.pcm")
+                                    output.outputStream().buffered().use { out ->
+                                        var at = 0L
+                                        while(at < samples) {
+                                            currentCoroutineContext().ensureActive()
+                                            val n = minOf(60L*16000,samples-at)
+                                            api.captionsAudioChunk(project,clipId,(startSample+at).toDouble()/16000,
+                                                n.toDouble()/16000,chunk.absolutePath)
+                                            check(chunk.length()==n*4) { "Incomplete audio for speaker analysis." }
+                                            chunk.inputStream().use { it.copyTo(out) }
+                                            at += n
+                                        }
                                     }
-                                }
-                            },progress = { stage, fraction -> state.update { it.copy(stage=stage,progress=fraction) } })
+                                },progress = { stage, fraction -> state.update { it.copy(stage=stage,progress=fraction) } })
+                        }
                         val attributed = withContext(Dispatchers.Default) { attributeSpeakers(before.lines,spans) }
                         state.update { it.copy(lines=attributed,speakersAnalyzed=true,stage="Ranking moments",progress=0f) }
                         checkpoint()
@@ -549,8 +591,12 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                 val plan = before.momentPlanJson.takeIf { it.isNotBlank() }?.let { AiPlan.fromJson(it) } ?: ai.plan(AiTask.MOMENT)
                 val result = withContext(AiWaitContext { stage -> state.update { it.copy(stage = stage) } }) {
                     runAiPlan(plan, "Local",
-                        local = { withContext(Dispatchers.Default) { findMoments(rankedLines, source.length, target, count, plan.strategy.minSeconds,
-                            plan.strategy.maxSeconds, plan.strategy.minScore, plan.strategy.weights.takeIf { plan.strategy.active },preset) } },
+                        local = { withContext(Dispatchers.Default) {
+                            val rankingContext = currentCoroutineContext()
+                            findMoments(rankedLines, source.length, target, count, plan.strategy.minSeconds,
+                                plan.strategy.maxSeconds, plan.strategy.minScore, plan.strategy.weights.takeIf { plan.strategy.active },
+                                preset, rankingContext::ensureActive)
+                        } },
                         onAttempt = { label -> state.update { it.copy(stage = label, progress = 0f) } },
                         remote = { route ->
                             val lines = rankedLines.filter { it.text.isNotBlank() }
@@ -566,7 +612,17 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                 .filter { it.end <= source.length + 0.001 }
                         })
                 }
+                if (result.value.isEmpty()) {
+                    state.update { it.copy(running = false, needsRanking = true,
+                        error = noMomentsMessage(rankedLines, source.length, target, plan.strategy.minSeconds,
+                            plan.strategy.maxSeconds, plan.strategy.minScore, result.source == "Local")) }
+                    checkpoint()
+                    return@launch
+                }
                 val ids = result.value.map { it.id }.toSet()
+                if ((before.trims.keys + before.drafts.keys).any { it !in ids }) {
+                    withContext(Dispatchers.IO) { AutoClipReviewStore.archiveDrafts(app.filesDir, before) }
+                }
                 val continueBatch = onRanked != null && result.value.isNotEmpty()
                 state.update { it.copy(running = continueBatch, candidates = result.value, momentProvider = result.source,
                     trims = it.trims.filterKeys { key -> key in ids }, drafts = it.drafts.filterKeys { key -> key in ids }.mapValues { (key, draft) ->
@@ -575,8 +631,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             } == true) draft else draft.copy(editChoice = "none")
                     },
                     selected = it.selected?.intersect(ids) ?: ids, target = target, limit = count,
-                    error = if (result.value.isEmpty()) noMomentsMessage(rankedLines, source.length, target, plan.strategy.minSeconds,
-                        plan.strategy.maxSeconds, plan.strategy.minScore, result.source == "Local") else null) }
+                    needsRanking = false, error = null) }
                 checkpoint()
                 if (continueBatch) onRanked?.invoke(result.value)
             } catch (e: CancellationException) {
@@ -665,7 +720,9 @@ internal class AutoClipViewModel(application: Application, private val path: Str
     private fun segmentsFor(review: AutoClipState, clip: Clip, id: MomentId? = null, highlight: Boolean = true,
         speakerLabels: Boolean = review.jobOptions?.speakerCaptions == true): List<CaptionSegment> {
         val source = requireNotNull(review.source)
-        return captionWindow(correctedLines(review.lines, id?.let { review.drafts[it] }), clip.sourceStart - source.offset, clip.duration).map { line ->
+        return captionWindow(correctedLines(review.lines, id?.let { review.drafts[it] }),
+            (clip.sourceStart - source.offset).coerceAtLeast(0.0), clip.duration,
+            allowSegmentClipping = review.hasEstimatedSegmentTiming).map { line ->
             // Native caption resplitting preserves an untimed-text segment.
             // Do not manufacture a word timestamp for the speaker label.
             val labeled = speakerLabels && line.speaker != null
@@ -739,14 +796,25 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         return file
     }
 
+    private suspend fun hasPublishedFile(output: MomentOutput): Boolean = withContext(Dispatchers.IO) {
+        if (output.published.isBlank()) return@withContext false
+        try {
+            app.contentResolver.openFileDescriptor(android.net.Uri.parse(output.published), "r")?.use {
+                it.statSize != 0L
+            } ?: false
+        } catch (_: java.io.IOException) { false }
+        catch (_: SecurityException) { false }
+    }
+
     fun separateOutputs(editor: EditorViewModel?, chosen: List<MomentCandidate>, export: Boolean,
         captions: Boolean, style: String, placement: String, title: Boolean, watermark: String, zoom: Boolean,
         brollFile: File? = null, leaseHeld: Boolean = false, resume: Boolean = false,
         progressBar: Boolean = false, emoji: String = "", fade: Boolean = false, optionsOverride: BatchOptions? = null,
-        onEditableReady: ((String) -> Unit)? = null) {
+        onEditableReady: ((String) -> Unit)? = null, retryMoment: MomentId? = null, newProjectCopy: Boolean = false) {
         val review = state.value
         val source = review.source ?: return
         require(onEditableReady == null || (editor == null && !export && chosen.size == 1))
+        require(!newProjectCopy || (!resume && !export && chosen.size == 1))
         if (review.batch != null && !resume) {
             state.update { it.copy(running = false, error = "Resume or clear the saved batch first.") }
             return
@@ -763,53 +831,61 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         batchCancel = false
         batchExporting = false
         val lastChoice = app.exports.lastChoice
-        val batchOptions = optionsOverride ?: BatchOptions(export, captions, style, placement, title, watermark.take(60), zoom,
+        val baseOptions = optionsOverride?.copy(export = export) ?: BatchOptions(export, captions, style, placement, title, watermark.take(60), zoom,
             brollFile?.absolutePath.orEmpty(), progressBar, emoji.take(20), fade,
             resolution = lastChoice.shortSide, fps = lastChoice.fps ?: 0, quality = lastChoice.quality.name)
-        val pending = PendingBatch(chosen.map { it.id }, batchOptions)
+        val batchOptions = if (export && baseOptions.resolution == 0)
+            baseOptions.copy(resolution = lastChoice.shortSide) else baseOptions
+        val previousProject = if (newProjectCopy) review.editableOutput(chosen.single().id)?.project.orEmpty() else ""
+        val pending = if (resume) requireNotNull(review.batch).copy(options = batchOptions)
+            else PendingBatch(chosen.map { it.id }, batchOptions, previousProject = previousProject)
+        require(retryMoment == null || retryMoment in pending.failures)
         state.update { it.copy(running = true, stage = "Batch preparing", progress = 0f, error = null) }
         var readyProject: String? = null
         var planSaved = false
         val work: suspend () -> ProjectView? = {
             try {
-                val file = verifiedAsset()
-                require(batchOptions.layoutReady && batchOptions.managedAssets.all { File(it).isFile }) {
-                    "Saved layout/B-roll media is missing. Clear the batch and rebind its media."
-                }
-                val format = if (batchOptions.aspect == "source" || batchOptions.fps == 0)
-                    sourceVideoFormat(api.request(JSONObject().put("method", "media.probe").put("path", file.absolutePath)) as JSONObject) else null
-                val rateNum = if (batchOptions.fps > 0) batchOptions.fps.toLong() else checkNotNull(format).rateNum
-                val rateDen = if (batchOptions.fps > 0) 1L else checkNotNull(format).rateDen
-                val fps = rateNum.toDouble() / rateDen
-                val ranges = planMomentAppend(source, fps, 0.0, chosen, review.trims)
-                val edits = ranges.associate { range ->
-                    val candidate = chosen.first { it.id == range.id }
-                    range.id to editorialSlices(range, source.offset, fps, candidate, review.drafts[range.id]?.editChoice ?: "none")
-                }
                 state.update { it.copy(batch = pending, automatic = null) }
                 checkpoint()
                 planSaved = true
-                var completed = 0
+                var sourceFile: File? = null
                 val usedStockIds = mutableSetOf<Long>()
-                for (range in ranges) {
+                // Successful entries are durable. Retry only outstanding entries, or one failed row.
+                for (candidate in chosen.sortedBy { review.trims[it.id]?.start ?: it.start }) {
+                    val id = candidate.id
                     if (batchCancel) break
-                    state.update { it.copy(stage = "Batch project ${completed + 1}/${ranges.size}", progress = completed.toFloat() / ranges.size) }
-                    val candidate = chosen.first { it.id == range.id }
-                    val draft = review.drafts[range.id]
-                    val options = batchOptions.withQuickStyle(draft?.renderOverride)
-                    val slices = edits.getValue(range.id)
-                    val config = outputFingerprint(options, candidate, draft)
-                    var existing = state.value.outputs.lastOrNull {
-                        it.id == range.id && it.sourceStart == range.sourceStart && it.duration == range.duration &&
-                            File(it.project).isDirectory && (it.config == config ||
-                                (draft == null && options.legacyCompatible() && it.config == options.legacyFingerprint()))
+                    val batch = requireNotNull(state.value.batch)
+                    if (retryMoment != null && id != retryMoment) continue
+                    if (id in batch.completed) {
+                        val saved = review.editableOutput(id)
+                        if (saved != null && (!batch.options.export || hasPublishedFile(saved))) continue
+                        state.update { it.copy(batch = batch.copy(completed = batch.completed - id)) }
                     }
+                    val completed = requireNotNull(state.value.batch).completed.size
+                    state.update { it.copy(stage = "Batch project ${completed + 1}/${pending.ids.size}",
+                        progress = completed.toFloat() / pending.ids.size) }
+                    val draft = review.drafts[id]
+                    val options = batchOptions.withQuickStyle(draft?.renderOverride)
+                    val config = outputFingerprint(options, candidate, draft)
+                    var existing = review.editableOutput(id)?.takeUnless { it.project == pending.previousProject }
                     val name = ((draft?.title ?: candidate.title).ifBlank { "Moment ${completed + 1}" }.take(35)
                         .replace(Regex("[^A-Za-z0-9 _-]"), "_").ifBlank { "Moment" } +
                         "-" + UUID.randomUUID().toString().take(8))
                     var target: String? = null
                     try {
                         if (existing == null) {
+                            val file = sourceFile ?: verifiedAsset().also { sourceFile = it }
+                            require(options.layoutReady && options.managedAssets.all { File(it).isFile }) {
+                                "Layout or B-roll media is missing. Clear the batch and rebind its media."
+                            }
+                            val format = if (options.aspect == "source" || options.fps == 0)
+                                sourceVideoFormat(api.request(JSONObject().put("method", "media.probe")
+                                    .put("path", file.absolutePath)) as JSONObject) else null
+                            val rateNum = if (options.fps > 0) options.fps.toLong() else checkNotNull(format).rateNum
+                            val rateDen = if (options.fps > 0) 1L else checkNotNull(format).rateDen
+                            val fps = rateNum.toDouble() / rateDen
+                            val range = planSeparateMoment(source, fps, candidate, review.trims[id])
+                            val slices = editorialSlices(range, source.offset, fps, candidate, draft?.editChoice ?: "none")
                             if (options.nativeTemplate != null) {
                                 require(draft?.editChoice == null || draft.editChoice == "none") {
                                     "Fixed native templates preserve their own timing. Clear the proposed cut/reorder or choose a standard recipe."
@@ -984,7 +1060,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                                 var faceKeys: List<FancamTransformKey> = emptyList()
                                 if (options.podcast == null && options.reframe in setOf("face", "dominant")) {
                                     try {
-                                        state.update { it.copy(stage = "Batch tracking face " + (completed + 1) + "/" + ranges.size) }
+                                        state.update { it.copy(stage = "Batch tracking face " + (completed + 1) + "/" + pending.ids.size) }
                                         faceKeys = withContext(Dispatchers.IO) {
                                             val start = clip.sourceStart
                                             val end = start + clip.duration
@@ -1074,27 +1150,24 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                         val saved = checkNotNull(existing)
                         val projectPath = checkNotNull(target)
                         val revision = withContext(Dispatchers.IO) { projectRevision(File(projectPath)) }
-                        val publishedStillPresent = saved.matchesPublishedRevision(revision) && withContext(Dispatchers.IO) {
-                            runCatching {
-                                app.contentResolver.openFileDescriptor(android.net.Uri.parse(saved.published), "r")?.use {
-                                    it.statSize != 0L
-                                } ?: false
-                            }.getOrDefault(false)
-                        }
+                        val choice = ExportChoice(options.resolution.takeIf { it > 0 } ?: lastChoice.shortSide,
+                            options.fps.takeIf { it > 0 }, options.quality.takeIf { it.isNotBlank() }?.let { ExportQuality.valueOf(it) }
+                                ?: ExportQuality.Recommended)
+                        val exportSettings = "${choice.shortSide}:${choice.fps ?: 0}:${choice.quality.name}"
+                        val publishedStillPresent = options.export && saved.matchesPublishedRevision(revision) &&
+                            saved.publishedSettings == exportSettings && hasPublishedFile(saved)
                         if (options.export && !batchCancel && !publishedStillPresent) {
                             val output = api.get(projectPath)
-                            state.update { it.copy(stage = "Batch export ${completed + 1}/${ranges.size}") }
+                            state.update { it.copy(stage = "Batch export ${completed + 1}/${pending.ids.size}") }
                             app.exports.dismiss()
                             batchExporting = true
-                            val choice = if (options.resolution == 0) app.exports.lastChoice else ExportChoice(options.resolution,
-                                options.fps.takeIf { it > 0 }, options.quality.takeIf { it.isNotBlank() }?.let { ExportQuality.valueOf(it) } ?: ExportQuality.Recommended)
                             app.exports.start(projectPath, output.name, output.width, output.height, choice).getOrThrow()
                             if (batchCancel) app.exports.cancel()
                             // The same export manager publishes the real engine output.
                             val terminal = app.exports.state.first { status ->
                                 if (status is ExportState.Running) state.update { it.copy(
-                                    stage = "Batch export " + (completed + 1) + "/" + ranges.size + " · " + (status.fraction * 100).toInt() + "%",
-                                    progress = ((completed + status.fraction) / ranges.size).coerceIn(0f, 1f)) }
+                                    stage = "Batch export " + (completed + 1) + "/" + pending.ids.size + " · " + (status.fraction * 100).toInt() + "%",
+                                    progress = ((completed + status.fraction) / pending.ids.size).coerceIn(0f, 1f)) }
                                 status is ExportState.Done || status is ExportState.Failed
                             }
                             batchExporting = false
@@ -1108,12 +1181,21 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                             if (published == null) {
                                 error("Output was rendered but could not be published. Open the separate project to export again.")
                             }
-                            state.update { st -> st.copy(outputs = st.outputs.map { if (it == saved) it.copy(published = published, publishedRevision = revision) else it }) }
+                            state.update { st -> st.copy(outputs = st.outputs.map { if (it == saved) it.copy(published = published, publishedRevision = revision, publishedSettings = exportSettings) else it }) }
                             checkpoint()
                         }
                         readyProject = projectPath
-                        completed++
-                        state.update { it.copy(progress = completed.toFloat() / ranges.size) }
+                        state.update { current ->
+                            val updated = requireNotNull(current.batch).record(id, null)
+                            current.copy(batch = updated, progress = updated.completed.size.toFloat() / pending.ids.size)
+                        }
+                        checkpoint()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        val detail = e.message ?: "Could not process this moment."
+                        state.update { it.copy(batch = requireNotNull(it.batch).record(id, detail)) }
+                        checkpoint()
                     } finally {
                         if (batchExporting) app.exports.cancel()
                         batchExporting = false
@@ -1125,9 +1207,15 @@ internal class AutoClipViewModel(application: Application, private val path: Str
                     }
                 }
                 if (batchCancel) state.update { it.copy(error = "Batch cancelled. Completed projects and exports are preserved. Resume when ready.") }
-                else if (completed == ranges.size) {
-                    state.update { it.copy(batch = null) }
-                    checkpoint()
+                else {
+                    val finished = requireNotNull(state.value.batch)
+                    if (finished.completed.size == finished.ids.size) {
+                        state.update { it.copy(batch = null) }
+                        checkpoint()
+                    } else {
+                        val detail = finished.failures.values.firstOrNull().orEmpty()
+                        state.update { it.copy(error = "${finished.completed.size}/${finished.ids.size} completed. $detail".trim()) }
+                    }
                 }
                 if (editor != null) api.get(path) else null
             } catch (e: CancellationException) {
@@ -1151,7 +1239,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         }
     }
 
-    fun resumeBatch(editor: EditorViewModel?) {
+    fun resumeBatch(editor: EditorViewModel?, retryMoment: MomentId? = null) {
         val snapshot = state.value
         val plan = snapshot.batch ?: return
         if (snapshot.running || snapshot.pending.isNotEmpty()) return
@@ -1163,7 +1251,7 @@ internal class AutoClipViewModel(application: Application, private val path: Str
         val o = plan.options
         separateOutputs(editor, chosen, o.export, o.captions, o.style, o.placement, o.title, o.watermark, o.zoom,
             o.broll.takeIf { it.isNotBlank() }?.let { File(it) }, resume = true,
-            progressBar = o.progress, emoji = o.emoji, fade = o.fade, optionsOverride = o)
+            progressBar = o.progress, emoji = o.emoji, fade = o.fade, optionsOverride = o, retryMoment = retryMoment)
     }
 
     fun clearBatch() {

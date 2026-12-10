@@ -39,5 +39,17 @@ fun main() {
     val weighted = findMoments(longSpeech, 120.0, 45.0, 2, 30, 60, 1, listOf(25,20,15,15,10,10,5))
     check(weighted.isNotEmpty() && weighted.all { it.end - it.start in 30.0..60.0 })
     check(findMoments(longSpeech, 120.0, 45.0, 2, 30, 60, 99, listOf(25,20,15,15,10,10,5)).isEmpty())
-    println("Moment finder and caption window: 16 checks passed")
+    val words = List(7200) { index ->
+        val start = index / 2.0
+        SpeechLine(start, start + 0.4, listOf("pertama", "gunakan", "ukuran", "yang", "sesuai")[index % 5])
+    }
+    val ranked = findMoments(words, 3600.0, 90.0, 6)
+    check(ranked.size == 6 && ranked.all { it.text.isNotEmpty() && it.end - it.start in 54.0..90.0 })
+    check(ranked.sortedBy { it.start }.zipWithNext().all { (a, b) -> a.end <= b.start })
+    val segmentCues = captionWindow(listOf(SpeechLine(0.0, 12.0, "first"), SpeechLine(12.0, 24.0, "second")),
+        0.1, 23.8, allowSegmentClipping = true)
+    check(segmentCues.map { it.text } == listOf("first", "second"))
+    check(segmentCues.first().start == 0.0 && segmentCues.last().end <= 23.8 && segmentCues.all { it.words.isEmpty() })
+    check(captionWindow(listOf(timed), 2.0, 3.0, allowSegmentClipping = true) == listOf(trimmed))
+    println("Moment finder and caption window passed, including 60-minute word-level ranking and trimmed segment captions")
 }

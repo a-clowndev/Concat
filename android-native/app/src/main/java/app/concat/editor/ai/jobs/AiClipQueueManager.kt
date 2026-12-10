@@ -284,7 +284,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
                 momentPlan = m.json().toString(), localModel = selectedModel, target = target, count = count)
             if (job.project.isNotBlank()) {
                 withContext(Dispatchers.IO) {
-                    val previous = AutoClipReviewStore.forProject(app.filesDir, job.project).load()
+                    val previous = reviewStore(job).load()
                     refreshQueueReview(previous, cfg)
                 }
             }
@@ -512,18 +512,16 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
         job.sourceSnapshot?.let { snapshot ->
             val saved = withContext(Dispatchers.IO) { reviewStore(job).load() }
             check(saved.source == null || saved.source == snapshot) { "Saved analysis source does not match this job." }
-            if (saved.lines.isNotEmpty() && (!job.refreshPlans || refreshQueueReview(saved, job.config).lines.isNotEmpty())) return snapshot
+            if (saved.source != null) return snapshot
             check(job.phase == ClipJobPhase.ANALYSIS) { "Saved analysis is unavailable." }
-            app.api.open(job.project)
-            check(snapshot.matches(app.api.get(job.project))) { "Saved source changed. Create a new job to analyze the changed video." }
             check(File(job.localFile).isFile) { "The selected source file is missing." }
             return snapshot
         }
-        // A completed transcript belongs to its saved analysis, not a mutable timeline.
+        // A saved source window belongs to the analysis and can be reopened
+        // from its verified file even if the editor no longer holds that clip.
         if (job.project.isNotBlank()) {
             val saved = withContext(Dispatchers.IO) { reviewStore(job).load() }
-            if (saved.source != null && saved.lines.isNotEmpty() &&
-                (!job.refreshPlans || refreshQueueReview(saved, job.config).lines.isNotEmpty())) return saved.source
+            saved.source?.let { return it }
         }
         val file = sourceFile(repo, job)
         var path = requireNotNull(repo.get(job.id)).project
@@ -588,7 +586,12 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
                     val store = reviewStore(job, path)
                     val previous = store.load()
                     val revised = refreshQueueReview(previous, job.config)
-                    if (revised != previous) store.save(revised)
+                    if (revised != previous) {
+                        if (previous.lines.isNotEmpty() && revised.lines.isEmpty()) {
+                            AutoClipReviewStore.archiveDrafts(app.filesDir, previous)
+                        }
+                        store.save(revised)
+                    }
                 }
                 repo.update(job.id) { it.copy(refreshPlans = false) }
             }
@@ -641,7 +644,7 @@ internal class AiClipQueueManager(private val app: ConcatApplication) {
                     else active.startQueuedReview(source, chosenModel.ifBlank { null }, language, cfg.target, cfg.count,
                         plans.first, plans.second, cfg.render)
                 }
-                loaded.candidates.isEmpty() -> active.resumeQueuedReview()
+                (loaded.needsRanking || loaded.candidates.isEmpty()) -> active.resumeQueuedReview()
             }
             var done = active.state.first { !it.running }
             // A previous "create projects" batch may have been paused before the

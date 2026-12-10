@@ -68,6 +68,13 @@ internal fun planMomentAppend(
     }
 }
 
+/** Each separate project starts at zero and has an independent source window. */
+internal fun planSeparateMoment(source: AutoClipSource, fps: Double, moment: MomentCandidate, trim: MomentTrim?): PlannedMoment {
+    val adjusted = moment.withTrim(trim, source.length)
+    val range = momentSourceRanges(source.offset, source.length, source.total, fps, listOf(adjusted)).single()
+    return PlannedMoment(moment.id, range.first, range.second, 0.0)
+}
+
 /** The last visible frame is strictly before the exclusive end of the trim. */
 internal fun momentPreviewRange(
     source: AutoClipSource, moment: MomentCandidate, trim: MomentTrim?, fps: Double, clipStart: Double,
@@ -105,6 +112,7 @@ internal data class MomentOutput(
     val config: String = "",
     val note: String = "",
     val publishedRevision: String = "",
+    val publishedSettings: String = "",
 )
 
 internal data class BatchOptions(
@@ -143,15 +151,6 @@ internal data class BatchOptions(
     val layoutReady: Boolean get() = (nativeTemplate?.ready ?: true) && (podcast?.ready ?: true)
 
 
-    fun legacyFingerprint(): String = java.security.MessageDigest.getInstance("SHA-256")
-        .digest(listOf(captions, style, placement, title, watermark, zoom, broll, progress, emoji, fade)
-            .joinToString("\u0000").toByteArray(Charsets.UTF_8))
-        .joinToString("") { "%02x".format(it.toInt() and 255) }
-
-    fun legacyCompatible() = aspect == "portrait" && reframe == "fit" && resolution == 0 && fps == 0 &&
-        quality.isEmpty() && keywordHighlight && !autoEmoji && !hookZoom && brollPaths.isEmpty() &&
-        !autoBroll && !brollTransition && captionLayout == "style" && !stockBroll && background == "none" && sourceVolume == 100 && nativeTemplate == null && podcast == null && !speakerCaptions
-
     fun fingerprint(): String = java.security.MessageDigest.getInstance("SHA-256")
         .digest(listOf(captions, style, placement, title, watermark, zoom, broll, progress, emoji, fade,
             aspect, reframe, resolution, fps, quality, keywordHighlight, autoEmoji, hookZoom,
@@ -164,8 +163,18 @@ internal data class BatchOptions(
         .joinToString("") { "%02x".format(it.toInt() and 255) }
 }
 
-internal data class PendingBatch(val ids: List<MomentId>, val options: BatchOptions) {
-    init { require(ids.size in 1..6 && ids.distinct().size == ids.size) }
+internal data class PendingBatch(val ids: List<MomentId>, val options: BatchOptions,
+    val completed: Set<MomentId> = emptySet(), val failures: Map<MomentId, String> = emptyMap(),
+    val previousProject: String = "") {
+    init {
+        require(ids.size in 1..6 && ids.distinct().size == ids.size)
+        require(previousProject.isEmpty() || ids.size == 1)
+        require(completed.all { it in ids } && failures.keys.all { it in ids && it !in completed })
+    }
+
+    fun record(id: MomentId, error: String?): PendingBatch =
+        if (error == null) copy(completed = completed + id, failures = failures - id)
+        else copy(completed = completed - id, failures = failures + (id to error.take(500)))
 }
 
 internal data class AutomaticPipeline(val target: Double, val count: Int, val options: BatchOptions? = null) {
@@ -229,7 +238,15 @@ internal data class AutoClipState(
     val sourceIdentity: SourceAssetIdentity? = null,
     val speakersAnalyzed: Boolean = false,
     val speechMetrics: SpeechRunMetrics? = null,
+    val needsRanking: Boolean = false,
+    val archivedDrafts: Boolean = false,
 ) {
+    val hasEstimatedSegmentTiming: Boolean
+        get() = transcriptProvider.contains("estimated segment timing", ignoreCase = true)
+
+    fun editableOutput(id: MomentId): MomentOutput? =
+        outputs.lastOrNull { it.id == id && File(it.project, "concat.json").isFile }
+
     fun assetFile(project: String = originProject): File? = source?.let {
         File(sourceAssetPath.ifBlank { it.path }).let { file ->
             if (file.isAbsolute) file else File(project, file.path)
@@ -292,7 +309,7 @@ internal class ClipOutputHistory(private val directory: File) {
                 setProperty("source", output.sourceStart.toString()); setProperty("duration", output.duration.toString())
                 setProperty("project", output.project); setProperty("published", output.published)
                 setProperty("config", output.config); setProperty("note", output.note)
-                setProperty("revision", output.publishedRevision)
+                setProperty("revision", output.publishedRevision); setProperty("settings", output.publishedSettings)
             }
             val temp = File.createTempFile("result-", ".tmp", directory)
             try {
@@ -307,7 +324,7 @@ internal class ClipOutputHistory(private val directory: File) {
         fun get(key: String) = requireNotNull(p.getProperty(key))
         return MomentOutput(MomentId(get("start").toDouble(), get("end").toDouble()),
             get("source").toDouble(), get("duration").toDouble(), get("project"), get("published"),
-            get("config"), get("note"), p.getProperty("revision", ""))
+            get("config"), get("note"), p.getProperty("revision", ""), p.getProperty("settings", ""))
     }
     fun load(): List<MomentOutput> = directory.listFiles().orEmpty().filter { it.extension == "properties" }
         .sortedByDescending { it.lastModified() }.mapNotNull { runCatching { read(it) }.getOrNull() }
@@ -405,7 +422,7 @@ internal class AutoClipReviewStore(
         put("source.media", source.media); put("source.track", source.track)
         put("source.offset", source.offset); put("source.length", source.length)
         put("source.path", source.path); put("source.total", source.total)
-        put("target", state.target); put("limit", state.limit)
+        put("target", state.target); put("limit", state.limit); put("needsRanking", state.needsRanking); put("archivedDrafts", state.archivedDrafts)
         put("transcriptProvider", state.transcriptProvider); put("momentProvider", state.momentProvider)
         put("speechModel", state.speechModel); put("language", state.language); put("resumeToken", state.resumeToken)
         put("transcriptPlan", state.transcriptPlanJson); put("momentPlan", state.momentPlanJson)
@@ -462,12 +479,17 @@ internal class AutoClipReviewStore(
         state.outputs.forEachIndexed { i, output ->
             val key = "output.$i"
             id(key, output.id); put("$key.source", output.sourceStart); put("$key.duration", output.duration)
-            put("$key.project", output.project); put("$key.published", output.published); put("$key.config", output.config); put("$key.note", output.note); put("$key.revision", output.publishedRevision)
+            put("$key.project", output.project); put("$key.published", output.published); put("$key.config", output.config); put("$key.note", output.note); put("$key.revision", output.publishedRevision); put("$key.settings", output.publishedSettings)
         }
         state.batch?.let { batch ->
             put("batch.ids", batch.ids.size)
-            batch.ids.forEachIndexed { i, moment -> id("batch.id.$i", moment) }
+            batch.ids.forEachIndexed { i, moment ->
+                id("batch.id.$i", moment)
+                if (moment in batch.completed) put("batch.id.$i.complete", true)
+                batch.failures[moment]?.let { put("batch.id.$i.error", it) }
+            }
             batch.options.write(p, "batch")
+            if (batch.previousProject.isNotEmpty()) put("batch.previousProject", batch.previousProject)
         }
         state.automatic?.let { automatic ->
             put("automatic.target", automatic.target); put("automatic.count", automatic.count)
@@ -547,14 +569,19 @@ internal class AutoClipReviewStore(
         val outputs = List(p.getProperty("outputs", "0").toInt().also { require(it in 0..10000) }) { i ->
             val key = "output.$i"
             MomentOutput(id(key), d("$key.source"), d("$key.duration"), s("$key.project"), s("$key.published"),
-                p.getProperty("$key.config", ""), p.getProperty("$key.note", ""), p.getProperty("$key.revision", "")).also {
+                p.getProperty("$key.config", ""), p.getProperty("$key.note", ""), p.getProperty("$key.revision", ""), p.getProperty("$key.settings", "")).also {
                 require(it.duration > 0 && it.sourceStart >= source.offset && it.sourceStart + it.duration <= source.offset + source.length + 0.001)
             }
         }
         val batchCount = p.getProperty("batch.ids", "0").toInt().also { require(it in 0..6) }
-        val batch = if (batchCount == 0) null else PendingBatch(List(batchCount) { id("batch.id.$it") },
-            readBatchOptions(p, "batch")).also {
-            require(it.ids.all { candidate -> candidates.any { m -> m.id == candidate } })
+        val batch = if (batchCount == 0) null else {
+            val ids = List(batchCount) { id("batch.id.$it") }
+            require(ids.all { candidate -> candidates.any { m -> m.id == candidate } })
+            val completed = ids.filterIndexed { i, _ -> p.getProperty("batch.id.$i.complete") == "true" }.toSet()
+            val failures = ids.mapIndexedNotNull { i, moment ->
+                p.getProperty("batch.id.$i.error")?.take(500)?.let { moment to it }
+            }.toMap()
+            PendingBatch(ids, readBatchOptions(p, "batch"), completed, failures, p.getProperty("batch.previousProject", ""))
         }
         val automatic = p.getProperty("automatic.target")?.let {
             AutomaticPipeline(d("automatic.target"), n("automatic.count", 6),
@@ -587,7 +614,8 @@ internal class AutoClipReviewStore(
             transcriptPlanJson = p.getProperty("transcriptPlan", "").take(256000),
             momentPlanJson = p.getProperty("momentPlan", "").take(256000),
             jobOptions = if (p.getProperty("jobOptions.exists") == "true") readBatchOptions(p, "jobOptions") else null,
-            selected = selected, drafts = drafts,
+            selected = selected, drafts = drafts, needsRanking = p.getProperty("needsRanking", "false").toBooleanStrict(),
+            archivedDrafts = p.getProperty("archivedDrafts", "false").toBooleanStrict(),
             analysisId = p.getProperty("analysisId", ""), originProject = p.getProperty("originProject", ""),
             sourceAssetPath = p.getProperty("sourceAssetPath", ""),
             speakersAnalyzed = p.getProperty("speakersAnalyzed", "false").toBooleanStrict(),
@@ -606,6 +634,18 @@ internal class AutoClipReviewStore(
             return AutoClipReviewStore(File(File(filesDir, "auto-clip-analyses"), "$id.properties"),
                 ClipOutputHistory(File(filesDir, "ai-clip-results")))
         }
+        /** Keep the prior edits in History when new ranking or speech invalidates their anchors. */
+        fun archiveDrafts(filesDir: File, previous: AutoClipState) {
+            if (previous.source == null || previous.analysisId.isBlank() ||
+                (previous.drafts.isEmpty() && previous.trims.isEmpty())) return
+            val identity = listOf(previous.analysisId, previous.resumeToken, previous.candidates.map { it.id },
+                previous.trims, previous.drafts).hashCode()
+            val id = UUID.nameUUIDFromBytes("draft-history:${previous.analysisId}:$identity".toByteArray(Charsets.UTF_8)).toString()
+            val archive = forAnalysis(filesDir, id)
+            if (!archive.file.isFile) archive.save(previous.copy(analysisId = id, archivedDrafts = true,
+                outputs = emptyList(), automatic = null, batch = null, pending = emptyList(), needsRanking = false))
+        }
+
         fun all(filesDir: File): List<AutoClipReviewStore> =
             listOf("auto-clip-analyses", "auto-clip-reviews").flatMap { directory ->
                 File(filesDir, directory).listFiles().orEmpty().filter { it.extension == "properties" }

@@ -6,8 +6,9 @@ import kotlin.math.abs
 internal data class TimedSpeechWord(val start: Double, val end: Double, val text: String, val keyword: Boolean = false)
 internal data class SpeechLine(val start: Double, val end: Double, val text: String, val words: List<TimedSpeechWord> = emptyList(), val speaker: Int? = null)
 
-/** Keep only complete audible words/untimed segments; never invent time or text for a cut. */
-internal fun captionWindow(lines: List<SpeechLine>, from: Double, duration: Double): List<SpeechLine> {
+/** Use complete measured words. Estimated segment cues can be clipped to the visible window. */
+internal fun captionWindow(lines: List<SpeechLine>, from: Double, duration: Double,
+    allowSegmentClipping: Boolean = false): List<SpeechLine> {
     require(from.isFinite() && duration.isFinite() && from >= 0 && duration > 0)
     val to = from + duration
     return lines.mapNotNull { line ->
@@ -19,15 +20,18 @@ internal fun captionWindow(lines: List<SpeechLine>, from: Double, duration: Doub
             if (words.isEmpty()) null else SpeechLine(words.first().start, words.last().end,
                 words.joinToString(" ") { it.text.trim() }, words, line.speaker)
         } else {
-            line.takeIf { it.text.isNotBlank() && it.start >= from && it.end <= to && it.end > it.start }
-                ?.copy(start = line.start - from, end = line.end - from)
+            val start = if (allowSegmentClipping) maxOf(line.start, from) else line.start
+            val end = if (allowSegmentClipping) minOf(line.end, to) else line.end
+            line.takeIf { it.text.isNotBlank() && start >= from && end <= to && end > start }
+                ?.copy(start = start - from, end = end - from)
         }
     }
 }
 internal data class MomentCandidate(val start: Double, val end: Double, val text: String, val score: Int, val title: String = "", val reason: String = "", val postCaption: String = "", val hashtags: String = "", val editAdvice: String = "", val opening: String = "", val closing: String = "", val cutMiddle: Pair<Double, Double>? = null, val hookReorder: Pair<Double, Double>? = null)
 
 /** Local ranking adapted from Klip Multi AI. Boundaries are actual ASR segment times, never fabricated word times. */
-internal fun findMoments(lines: List<SpeechLine>, duration: Double, target: Double = 45.0, limit: Int = 5, minSeconds: Int = 0, maxSeconds: Int = 0, minScore: Int = 0, weights: List<Int>? = null, preset: ContentPreset = ContentPreset.AUTO): List<MomentCandidate> {
+internal fun findMoments(lines: List<SpeechLine>, duration: Double, target: Double = 45.0, limit: Int = 5, minSeconds: Int = 0, maxSeconds: Int = 0, minScore: Int = 0, weights: List<Int>? = null, preset: ContentPreset = ContentPreset.AUTO,
+    checkCancelled: () -> Unit = {}): List<MomentCandidate> {
     require(duration.isFinite() && duration > 0 && target in 10.0..90.0 && limit in 1..6)
     val minimum = if (minSeconds > 0) minSeconds.toDouble() else target * .6
     val maximum = if (maxSeconds > 0) maxSeconds.toDouble() else minOf(90.0, target * 1.2)
@@ -55,49 +59,74 @@ internal fun findMoments(lines: List<SpeechLine>, duration: Double, target: Doub
         ContentPreset.TALKING_HEAD -> Regex("\\b(pengalaman|cerita|menurut|belajar|experience|story|opinion)\\b", RegexOption.IGNORE_CASE)
         else -> null
     }
-    val ranked = mutableListOf<MomentCandidate>()
-    for (i in valid.indices) {
-        var words = 0
-        var hooks = 0
-        var questions = 0
-        var specific = 0
-        val speakers = mutableSetOf<Int>()
-        val opening = hook.containsMatchIn(valid[i].text.take(120))
-        for (j in i until valid.size) {
-            val end = minOf(valid[j].end, duration)
-            val span = end - valid[i].start
-            if (span > maximum) break
-            words += valid[j].text.trim().split(Regex("\\s+")).size
-            hooks += hook.findAll(valid[j].text).count()
-            if (valid[j].text.trimEnd().endsWith('?')) questions++
-            valid[j].speaker?.let { speakers += it }
-            specific += presetCue?.findAll(valid[j].text)?.count() ?: 0
-            if (span < minimum) continue
-            val rawScore = if (weights == null) (words / span * 14 + hooks * 7 + questions * 5 + (if (opening) 14 else 0) - abs(span - target) / target * 10).toInt()
-            else {
-                // Text-derived proxies only; no claim to measure viewer retention or AV quality.
-                val components = listOf(if (opening) 95.0 else minOf(70.0, hooks * 20.0),
-                    (100 - abs(span - target) / target * 100).coerceIn(0.0,100.0),
-                    (words / span * 18).coerceIn(0.0,100.0), minOf(100.0, hooks * 16.0 + 20),
-                    minOf(100.0, questions * 35.0 + 20), if (j > i) 75.0 else 40.0)
-                (components.zip(weights.take(6)).sumOf { (v,w) -> v*w } / weights.take(6).sum()).toInt().coerceIn(1,99)
-            }
-            val dialogue = preset.dialogue && speakers.size >= 2
-            val bonus = (if (dialogue) 8 + (if (questions > 0) 4 else 0) else 0) + minOf(8, specific * 2)
-            val score = if (weights == null) rawScore + bonus else (rawScore + bonus).coerceAtMost(99)
-            val text = valid.subList(i, j + 1).joinToString(" ") { it.text }
-            val title = text.trim().split(Regex("\\s+"), limit = 9).take(8).joinToString(" ")
-            val reason = "$hooks hook cues · $questions questions · " +
-                "${(words / span * 60).toInt()} words/min · ${span.toInt()}s" +
-                if (dialogue) " · ${speakers.size} speakers" else ""
-            ranked += MomentCandidate(valid[i].start, end, text, score, title, reason,
-                opening = valid[i].text.take(240), closing = valid[j].text.take(240))
-        }
-    }
+    val whitespace = Regex("\\s+")
+    val wordCounts = valid.map { it.text.trim().split(whitespace).size }
+    val hookCounts = valid.map { hook.findAll(it.text).count() }
+    val questionEnds = valid.map { it.text.trimEnd().endsWith('?') }
+    val presetCounts = valid.map { presetCue?.findAll(it.text)?.count() ?: 0 }
+    val openings = valid.map { hook.containsMatchIn(it.text.take(120)) }
+    val weightTotal = weights?.take(6)?.sum()?.toDouble() ?: 1.0
+
+    // Re-scan for each of the at most six winners. Keep only the best remaining
+    // window in memory while preserving score, chronological tie order and overlap rules.
+    data class Window(val first: Int, val last: Int, val end: Double, val score: Int,
+        val words: Int, val hooks: Int, val questions: Int, val speakers: Int)
+
     val chosen = mutableListOf<MomentCandidate>()
-    for (candidate in ranked.sortedWith(compareByDescending<MomentCandidate> { it.score }.thenBy { it.start })) {
-        if ((weights == null || candidate.score >= minScore) && chosen.all { candidate.end <= it.start || candidate.start >= it.end }) chosen += candidate
-        if (chosen.size == limit) break
+    while (chosen.size < limit) {
+        var best: Window? = null
+        for (i in valid.indices) {
+            checkCancelled()
+            val start = valid[i].start
+            if (chosen.any { start >= it.start && start < it.end }) continue
+            val nextStart = chosen.filter { it.start >= start }.minOfOrNull { it.start }
+            var words = 0
+            var hooks = 0
+            var questions = 0
+            var specific = 0
+            val speakers = if (preset.dialogue) mutableSetOf<Int>() else null
+            val opening = openings[i]
+            for (j in i until valid.size) {
+                val end = minOf(valid[j].end, duration)
+                val span = end - start
+                if (span > maximum || (nextStart != null && end > nextStart)) break
+                words += wordCounts[j]
+                hooks += hookCounts[j]
+                if (questionEnds[j]) questions++
+                valid[j].speaker?.let { speakers?.add(it) }
+                specific += presetCounts[j]
+                if (span < minimum) continue
+                val rawScore = if (weights == null) {
+                    (words / span * 14 + hooks * 7 + questions * 5 + (if (opening) 14 else 0) -
+                        abs(span - target) / target * 10).toInt()
+                } else {
+                    val weighted = (if (opening) 95.0 else minOf(70.0, hooks * 20.0)) * weights[0] +
+                        (100 - abs(span - target) / target * 100).coerceIn(0.0, 100.0) * weights[1] +
+                        (words / span * 18).coerceIn(0.0, 100.0) * weights[2] +
+                        minOf(100.0, hooks * 16.0 + 20) * weights[3] +
+                        minOf(100.0, questions * 35.0 + 20) * weights[4] +
+                        (if (j > i) 75.0 else 40.0) * weights[5]
+                    (weighted / weightTotal).toInt().coerceIn(1, 99)
+                }
+                val speakerCount = speakers?.size ?: 0
+                val bonus = (if (speakerCount >= 2) 8 + (if (questions > 0) 4 else 0) else 0) +
+                    minOf(8, specific * 2)
+                val score = if (weights == null) rawScore + bonus else (rawScore + bonus).coerceAtMost(99)
+                if ((weights == null || score >= minScore) && score > (best?.score ?: Int.MIN_VALUE)) {
+                    best = Window(i, j, end, score, words, hooks, questions, speakerCount)
+                }
+            }
+        }
+        val window = best ?: break
+        val start = valid[window.first].start
+        val span = window.end - start
+        val text = valid.subList(window.first, window.last + 1).joinToString(" ") { it.text }
+        val title = text.trim().split(whitespace, limit = 9).take(8).joinToString(" ")
+        val reason = "${window.hooks} hook cues · ${window.questions} questions · " +
+            "${(window.words / span * 60).toInt()} words/min · ${span.toInt()}s" +
+            if (window.speakers >= 2) " · ${window.speakers} speakers" else ""
+        chosen += MomentCandidate(start, window.end, text, window.score, title, reason,
+            opening = valid[window.first].text.take(240), closing = valid[window.last].text.take(240))
     }
     if (chosen.isEmpty()) return emptyList()
     if (weights != null) return chosen

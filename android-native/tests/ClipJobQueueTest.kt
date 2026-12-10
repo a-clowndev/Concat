@@ -105,19 +105,22 @@ fun main() {
         val output = MomentOutput(moment.id, 0.0, 20.0, "/output", "content://media/1")
         val analysis = AutoClipState(source = source, lines = listOf(line), candidates = listOf(moment),
             selected = setOf(moment.id), trims = mapOf(moment.id to MomentTrim(1.0, 19.0)),
-            drafts = mapOf(moment.id to MomentDraft("old title")), speechModel = config.localModel,
+            drafts = mapOf(moment.id to MomentDraft("old title", mapOf(CaptionEditKey(0, -1) to "corrected text"))),
+            speechModel = config.localModel,
             transcriptPlanJson = config.transcriptPlan, momentPlanJson = config.momentPlan,
             resumeToken = "retained-token", outputs = listOf(output))
         val revisedRank = refreshQueueReview(analysis, reroute.config)
         check(revisedRank.source == source && revisedRank.lines == listOf(line) && revisedRank.resumeToken == "retained-token")
-        check(revisedRank.outputs == listOf(output) && revisedRank.candidates.isEmpty() && revisedRank.selected == null &&
-            revisedRank.trims.isEmpty() && revisedRank.drafts.isEmpty() && revisedRank.automatic != null)
+        check(revisedRank.outputs == listOf(output) && revisedRank.candidates == analysis.candidates &&
+            revisedRank.selected == analysis.selected && revisedRank.trims == analysis.trims &&
+            revisedRank.drafts == analysis.drafts && revisedRank.needsRanking && revisedRank.automatic != null)
         check(refreshQueueReview(revisedRank, reroute.config) == revisedRank)
         // Duration-only retry preserves downloaded footage, usable ASR and output receipts.
         val durationOnly = refreshQueueReview(analysis.copy(target = config.target, limit = config.count), config.copy(target = 15.0, count = 2))
         check(durationOnly.target == 15.0 && durationOnly.limit == 2 && durationOnly.automatic?.target == 15.0)
         check(durationOnly.lines == analysis.lines && durationOnly.resumeToken == "retained-token" &&
-            durationOnly.outputs == analysis.outputs && durationOnly.candidates.isEmpty())
+            durationOnly.outputs == analysis.outputs && durationOnly.candidates == analysis.candidates &&
+            durationOnly.drafts == analysis.drafts && durationOnly.needsRanking)
         check(refreshQueueReview(durationOnly, config.copy(target = 15.0, count = 2)) == durationOnly)
         val durationQueue = ClipJobQueue(dir.resolve("duration-retry.properties"))
         durationQueue.add(listOf(a.copy(project = "/p", localFile = "/source.mp4")))
@@ -128,7 +131,9 @@ fun main() {
         check(ClipJobQueue(dir.resolve("duration-retry.properties")).get(a.id) == shortened)
         val revisedSpeech = refreshQueueReview(analysis, reroute.config.copy(transcriptPlan = "{new speech}"))
         check(revisedSpeech.source == source && revisedSpeech.lines.isEmpty() && revisedSpeech.resumeToken != "retained-token")
-        check(revisedSpeech.outputs == listOf(output))
+        check(revisedSpeech.outputs == listOf(output) && revisedSpeech.trims == analysis.trims)
+        check(revisedSpeech.drafts.getValue(moment.id).title == "old title" &&
+            revisedSpeech.drafts.getValue(moment.id).corrections.isEmpty())
         check(refreshQueueReview(revisedSpeech, reroute.config.copy(transcriptPlan = "{new speech}")) == revisedSpeech)
         check(runCatching { refreshQueueReview(analysis.copy(batch = PendingBatch(listOf(moment.id), config.render)), reroute.config) }.isFailure)
         // Old versions began long-video fallback at 600s; a finished small-model

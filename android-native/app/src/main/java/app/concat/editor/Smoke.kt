@@ -231,8 +231,10 @@ object Smoke {
                     val detachedSource = checkNotNull(AutoClipSource.capture(detachedView, detachedClip.id))
                     val detachedStore = AutoClipReviewStore.forProject(app.filesDir, detachedPath)
                     val detachedOptions = plainClipOptions()
+                    val invalidMoment = MomentCandidate(.1, .101, "Subframe", 65)
+                    val overlappingMoment = MomentCandidate(.8, 1.8, "Overlapping", 75)
                     withContext(Dispatchers.IO) {
-                        detachedStore.save(AutoClipState(source = detachedSource, candidates = listOf(candidate), lines = timed,
+                        detachedStore.save(AutoClipState(source = detachedSource, candidates = listOf(candidate, invalidMoment, overlappingMoment), lines = timed,
                             sourceIdentity = SourceAssetIdentity.read(clip), selected = setOf(candidate.id)))
                     }
                     app.api.apply(detachedPath, Commands.removeClips(listOf(detachedClip.id)))
@@ -244,7 +246,7 @@ object Smoke {
                     val detachedController = AutoClipViewModel(app, detachedPath, detachedOwner)
                     try {
                         val loaded = withTimeout(30_000) { detachedController.state.first { !it.running } }
-                        check(loaded.candidates.single() == candidate && loaded.analysisId.isNotBlank())
+                        check(loaded.candidates.first() == candidate && loaded.analysisId.isNotBlank())
                         val advancedReady = CompletableDeferred<String>()
                         detachedController.separateOutputs(null, listOf(candidate), false, false, detachedOptions.style,
                             detachedOptions.placement, false, "", false, optionsOverride = detachedOptions,
@@ -266,6 +268,19 @@ object Smoke {
                         check(withContext(Dispatchers.IO) {
                             AutoClipReviewStore.forAnalysis(app.filesDir, loaded.analysisId).load().outputs.size == 1
                         })
+                        detachedController.separateOutputs(null, listOf(invalidMoment, candidate, overlappingMoment),
+                            false, false, detachedOptions.style, detachedOptions.placement, false, "", false,
+                            optionsOverride = detachedOptions)
+                        val partial = withTimeout(60_000) { detachedController.state.first { !it.running } }
+                        check(partial.outputs.size == 2 && partial.editableOutput(candidate.id)?.project == readyPath)
+                        val partialBatch = requireNotNull(partial.batch)
+                        check(partialBatch.completed == setOf(candidate.id, overlappingMoment.id) &&
+                            partialBatch.failures.keys == setOf(invalidMoment.id))
+                        check(detachedStore.load().batch == partial.batch)
+                        detachedController.resumeBatch(null, invalidMoment.id)
+                        val retried = withTimeout(60_000) { detachedController.state.first { !it.running } }
+                        check(retried.outputs == partial.outputs && retried.batch?.failures?.keys == setOf(invalidMoment.id))
+                        Log.i(TAG, "smoke: overlapping separate outputs and durable per-moment batch failure passed")
                         Log.i(TAG, "smoke: P0 review and native separate output survive original timeline deletion and close")
                         Log.i(TAG, "smoke: P2 plain native Advanced Edit handoff preserves source format without captions or overlays")
                     } finally {
@@ -335,12 +350,24 @@ object Smoke {
                     app.api.save(first.project)
                     app.api.close(first.project, save = false)
                     check(!first.matchesPublishedRevision(projectRevision(File(first.project))))
+                    withContext(Dispatchers.IO) {
+                        val saved = checkpoint.load()
+                        checkpoint.save(saved.copy(jobOptions = opts.copy(resolution = 480, quality = "Smaller")))
+                    }
                     queue.exportSelected(jobId)
                     awaitJob()
                     val latest = withContext(Dispatchers.IO) { checkpoint.load().outputs.single() }
                     check(latest.project == first.project && latest.published != first.published)
                     check(latest.matchesPublishedRevision(projectRevision(File(latest.project))))
+                    check(latest.publishedSettings == "480:${opts.fps}:Smaller")
                     check(app.contentResolver.openFileDescriptor(android.net.Uri.parse(latest.published), "r")?.use { it.statSize > 0 } == true)
+                    val metadata = android.media.MediaMetadataRetriever()
+                    try {
+                        metadata.setDataSource(app, android.net.Uri.parse(latest.published))
+                        val width = requireNotNull(metadata.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)).toInt()
+                        val height = requireNotNull(metadata.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)).toInt()
+                        check(minOf(width, height) == 480) { "Re-export ignored the requested resolution." }
+                    } finally { metadata.release() }
                     Log.i(TAG, "smoke: persistent queue MP4 publication and revision-aware re-export passed")
                     // Round-trip a real native project and ensure the media points to the restored folder.
                     val zip = java.io.ByteArrayOutputStream()
@@ -443,6 +470,33 @@ object Smoke {
                         try { check(exact.matches(unchanged) && unchanged.clip(original.clip) == changed.clip(original.clip)) }
                         finally { app.api.close(result.project, save = false) }
                         Log.i(TAG, "smoke: editor background queue preserves selected source and concurrent native project edits")
+
+                        // Capture a fresh window, remove it before the queue claims
+                        // it and force a Whisper cache miss with a distinct offset.
+                        val beforeDetach = app.api.open(result.project)
+                        val staged = app.api.apply(result.project, JSONObject().put("op", "addMomentRanges")
+                            .put("mediaId", original.media).put("trackId", original.track).put("start", beforeDetach.duration)
+                            .put("ranges", JSONArray().put(JSONArray().put(original.offset + 2 * frame).put(original.length - 3 * frame))))
+                        val stagedId = requireNotNull(staged.createdId)
+                        val detachedWindow = requireNotNull(AutoClipSource.capture(staged, stagedId))
+                        app.api.apply(result.project, Commands.removeClips(listOf(stagedId)))
+                        app.api.save(result.project)
+                        app.api.close(result.project, save = false)
+                        val detachedJob = projectClipJob(result.project, "Detached speech source", detachedWindow,
+                            requireNotNull(review.assetFile()).absolutePath,
+                            result.config.copy(automatic = false, render = defaultClipOptions()))
+                        val detachedJobId = requireNotNull(queue.submitProject(detachedJob))
+                        val detachedResult = withTimeout(420_000) {
+                            queue.jobs.first { records -> records.any { it.id == detachedJobId &&
+                                it.status in setOf(ClipJobStatus.REVIEW, ClipJobStatus.FAILED, ClipJobStatus.PAUSED) } }
+                                .first { it.id == detachedJobId }
+                        }
+                        check(detachedResult.status == ClipJobStatus.REVIEW) { "Detached ASR: ${detachedResult.error}" }
+                        withTimeout(10_000) { queue.running.first { !it } }
+                        val restoredSpeech = requireNotNull(queue.review(detachedResult))
+                        check(restoredSpeech.source == detachedWindow && restoredSpeech.lines.isNotEmpty() &&
+                            restoredSpeech.speechMetrics?.model == "tiny-q5_1")
+                        Log.i(TAG, "smoke: Whisper transcribed a saved source window without its original timeline item")
 
                     }
                 }

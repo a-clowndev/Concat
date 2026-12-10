@@ -147,7 +147,7 @@ jobs:
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
           kotlinc android-native/app/src/main/java/app/concat/editor/ui/editor/{MomentFinder,SpeakerAnalysis,AutoClipRanges,AutoClipReview,AutoClipDraft}.kt android-native/tests/{MomentFinderTest,AutoClipRangesTest,AutoClipReviewTest,SpeakerAnalysisTest}.kt -include-runtime -d "$tmp/tests.jar"
-          java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.MomentFinderTestKt
+          java -Xmx256m -cp "$tmp/tests.jar" app.concat.editor.ui.editor.MomentFinderTestKt
           java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.AutoClipRangesTestKt
           java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.AutoClipReviewTestKt
           java -cp "$tmp/tests.jar" app.concat.editor.ui.editor.SpeakerAnalysisTestKt
@@ -310,8 +310,8 @@ jobs:
       # the key and its password reach this one step, the password through
       # the environment and never the command line, and the keystore is
       # removed once the signature is on. apksigner replaces the run's
-      # signature rather than adding to it. A release with no key set keeps
-      # the run's key and says so in the run's annotations.
+      # signature rather than adding to it. Add-ons publication also requires
+      # a certificate fingerprint pinned in repository settings.
       #
       # apksigner is told everything it would otherwise stop and ask for:
       # which key (ANDROID_KEY_ALIAS, or the keystore's first alias, which
@@ -326,6 +326,8 @@ jobs:
           (github.event_name == 'push' || github.event_name == 'workflow_dispatch')))
         timeout-minutes: 10
         env:
+          ADDONS_RELEASE: ${{ github.repository == 'a-clowndev/Concat' && github.ref == 'refs/heads/integration/main-multi-klip-addons' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+          EXPECTED_CERT: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -333,11 +335,20 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$KEYSTORE_B64" ]; then
+            if [[ "$ADDONS_RELEASE" == true ]]; then
+              echo '::error::Set ANDROID_KEYSTORE to the permanent Android release keystore.'
+              exit 1
+            fi
             echo "::warning::ANDROID_KEYSTORE is not set; the APK keeps the key made for this run"
-            echo "stable=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          keystore=$RUNNER_TEMP/release.keystore
+          if [[ "$ADDONS_RELEASE" == true && ! "$EXPECTED_CERT" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo '::error::Set ANDROID_SIGNING_CERT_SHA256 to the permanent signing certificate SHA-256 (64 hex characters).'
+            exit 1
+          fi
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/concat-signing-XXXXXX")
+          trap 'rm -f "$keystore"' EXIT
           echo "$KEYSTORE_B64" | base64 --decode > "$keystore"
           alias=$KEY_ALIAS
           if [ -z "$alias" ]; then
@@ -355,9 +366,16 @@ jobs:
           apk=$APK
           "$tools/apksigner" sign --ks "$keystore" --ks-pass env:KEYSTORE_PASSWORD \
             --ks-key-alias "$alias" --key-pass env:KEY_PASSWORD "$apk" < /dev/null
-          rm -f "$keystore"
-          "$tools/apksigner" verify --print-certs "$apk"
-          echo "stable=true" >> "$GITHUB_OUTPUT"
+          report=$("$tools/apksigner" verify --print-certs "$apk")
+          printf '%s\n' "$report"
+          cert=$(awk -F ': ' '/^Signer #[0-9]+ certificate SHA-256 digest:/ { print tolower($2) }' <<< "$report")
+          if [[ "$ADDONS_RELEASE" == true && "$cert" != "${EXPECTED_CERT,,}" ]]; then
+            echo '::error::The APK signing certificate does not match the repository fingerprint.'
+            exit 1
+          fi
+          if [[ "$ADDONS_RELEASE" == true ]]; then
+            echo "certificate=$cert" >> "$GITHUB_OUTPUT"
+          fi
 
       # The engine's library as the linker made it, with its symbol table:
       # what a trace's offsets are looked up in, by the BuildId the trace
@@ -435,7 +453,7 @@ jobs:
           mkdir stage
           cp "$APK" "stage/Concat-$VERSION-android-${{ matrix.abi }}.apk"
           if [[ "${{ matrix.ship }}" == "true" ]]; then
-            echo "${{ steps.sign.outputs.stable || 'false' }}" > stage/signing-stable.txt
+            echo "${{ steps.sign.outputs.certificate }}" > stage/signing-certificate.txt
           fi
           ls -l stage
 
@@ -571,6 +589,7 @@ jobs:
           SOURCE_SHA: ${{ github.sha }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          EXPECTED_CERT: ${{ vars.ANDROID_SIGNING_CERT_SHA256 }}
         run: |
           set -euo pipefail
           cd release-apk
@@ -584,10 +603,18 @@ jobs:
           sha256sum "$apk" > SHA256SUMS.txt
           # Run-specific, non-v tag: no overwrite or upstream desktop release.
           tag="android-addons-${SOURCE_SHA:0:12}-${RUN_ID}-${RUN_ATTEMPT}"
-          if [[ "$(cat signing-stable.txt 2>/dev/null || true)" == true ]]; then
-            signing_note="Signed with the configured repository key. Updates require the same signing certificate as the installed APK."
-          else
-            signing_note="CI preview key generated for this run; installation over prior APKs is not guaranteed. Preserve project data; do not uninstall to update."
+          if [[ ! "$EXPECTED_CERT" =~ ^[[:xdigit:]]{64}$ ||
+                "$(cat signing-certificate.txt 2>/dev/null)" != "${EXPECTED_CERT,,}" ]]; then
+            echo '::error::Add-ons release requires ANDROID_KEYSTORE and the matching ANDROID_SIGNING_CERT_SHA256.'
+            exit 1
+          fi
+          sdk=${ANDROID_HOME:-$ANDROID_SDK_ROOT}
+          tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          report=$("$tools/apksigner" verify --print-certs "$apk")
+          cert=$(awk -F ': ' '/^Signer #[0-9]+ certificate SHA-256 digest:/ { print tolower($2) }' <<< "$report")
+          if [[ "$cert" != "${EXPECTED_CERT,,}" ]]; then
+            echo '::error::The staged APK certificate differs from the approved release certificate.'
+            exit 1
           fi
           cat > notes.md <<EOF
           Android ARM64 APK for the Concat add-ons integration branch.
@@ -600,7 +627,8 @@ jobs:
           Physical ARM64 device behavior has not been validated by those tests.
 
           This is an integration preview, not an official Concat stable release.
-          ${signing_note}
+          Android signing certificate SHA-256: ${cert}
+          In-place updates require that the installed APK uses this certificate.
           EOF
           gh release create "$tag" "$apk" SHA256SUMS.txt \
             --target "$SOURCE_SHA" \

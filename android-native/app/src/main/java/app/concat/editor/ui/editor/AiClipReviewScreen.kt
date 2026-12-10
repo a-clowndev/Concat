@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.widget.VideoView
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -51,6 +52,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import app.concat.editor.concat
 import app.concat.editor.ui.components.ConcatIcon
 import app.concat.editor.ui.icons.ConcatIcons
+import app.concat.editor.ui.timecode
 import app.concat.editor.ui.theme.ConcatColors
 import app.concat.editor.ui.theme.ConcatType
 import kotlinx.coroutines.CancellationException
@@ -58,6 +60,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import java.io.File
 
 /** The review owns no native timeline. Opening a native project is an explicit navigation action. */
@@ -119,7 +122,9 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
     fun compatible(moment: MomentCandidate) = (state.drafts[moment.id]?.editChoice ?: "none") in
         editorialChoices(moment, state.trims[moment.id], options.nativeTemplate != null, source, outputFps)
     val layoutReady = options.layoutReady && options.managedAssets.all { File(it).isFile }
-    val outputReady = editable && selected.isNotEmpty() && readable && layoutReady && selected.all(::compatible)
+    fun canMakeProject(moment: MomentCandidate) = editable && readable && layoutReady && compatible(moment)
+    fun canUseProject(moment: MomentCandidate) = editable && (state.editableOutput(moment.id) != null || canMakeProject(moment))
+    val outputReady = selected.isNotEmpty() && selected.all(::canUseProject)
     val gallery = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(10)) { uris ->
         if (uris.isNotEmpty() && editable) scope.launch {
             copyingAssets = true
@@ -151,12 +156,12 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
             finally { saving = false }
         }
     }
-    fun create(export: Boolean, moments: List<MomentCandidate> = selected, open: Boolean = false) {
+    fun create(export: Boolean, moments: List<MomentCandidate> = selected, open: Boolean = false, newCopy: Boolean = false) {
         error = null
         startWork {
             model.separateOutputs(null, moments, export, options.captions, options.style, options.placement,
                 options.title, options.watermark, options.zoom, optionsOverride = options.copy(export = export),
-                onEditableReady = if (open) { path -> onOpenEditor(path, null) } else null)
+                onEditableReady = if (open) { path -> onOpenEditor(path, null) } else null, newProjectCopy = newCopy)
         }
     }
     if (stockPicker) PixabayPickerDialog(onClose = { stockPicker = false }, onPicked = {
@@ -168,6 +173,8 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
         title = { Text(stringResource(R.string.phoneAiReview_sharedSettings)) },
         text = { Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(7.dp)) {
             Text(stringResource(R.string.phoneAiReview_plainExplain), color = ConcatColors.fgMuted)
+            if (state.outputs.isNotEmpty()) Text(stringResource(R.string.phoneAiReview_keepEditedProjects), color = ConcatColors.fgMuted)
+            if (state.hasEstimatedSegmentTiming) Text(stringResource(R.string.phoneAiReview_segmentTiming), color = ConcatColors.fgMuted)
             TextButton(enabled = editable, onClick = { model.setOptions(defaultClipOptions()) }) { Text(stringResource(R.string.phoneAiReview_resetRecipe)) }
             Text(stringResource(R.string.phoneAiReview_preserveOverrides), style = ConcatType.label, color = ConcatColors.fgMuted)
             ClipRenderOptions(options, editable, model::setOptions,
@@ -339,7 +346,7 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
             itemsIndexed(state.candidates, key = { _, item -> "${item.start}:${item.end}" }) { index, moment ->
                 val trim = state.trims[moment.id]
                 val actual = moment.withTrim(trim, source?.length)
-                val output = state.outputs.lastOrNull { it.id == moment.id && File(it.project).isDirectory }
+                val output = state.editableOutput(moment.id)
                 Column(Modifier.fillMaxWidth().background(ConcatColors.raised, RoundedCornerShape(12.dp)).padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -364,12 +371,27 @@ internal fun AiClipReviewScreen(project: String, analysisId: String?, session: I
                         TextButton(enabled = editable, onClick = { quickMoment = moment }) { Text(stringResource(R.string.phoneAiReview_quick)) }
                         TextButton(enabled = editable && readable, onClick = { correctionMoment = moment }) { Text(stringResource(R.string.phoneAiReview_words)) }
                     }
-                    if (!compatible(moment)) Text(stringResource(R.string.phoneAiReview_invalidEdit), color = ConcatColors.warn)
-                    OutlinedButton(onClick = { create(false, listOf(moment), open = true) },
-                        enabled = editable && readable && layoutReady && compatible(moment), modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiReview_advanced)) }
+                    if (output == null && !compatible(moment)) Text(stringResource(R.string.phoneAiReview_invalidEdit), color = ConcatColors.warn)
+                    OutlinedButton(onClick = {
+                        if (output != null) flushAnd { onOpenEditor(output.project, null) }
+                        else create(false, listOf(moment), open = true)
+                    }, enabled = if (output != null) !state.running && !queueRunning && !saving else canMakeProject(moment),
+                        modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiReview_advanced)) }
                     if (output != null) {
-                        OutlinedButton(onClick = { flushAnd { onOpenEditor(output.project, null) } },
-                            enabled = !state.running && !queueRunning && !saving, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.phoneAiReview_previous)) }
+                        TextButton(onClick = { create(false, listOf(moment), open = true, newCopy = true) },
+                            enabled = canMakeProject(moment)) { Text(stringResource(R.string.phoneAiReview_newProjectCopy)) }
+                    }
+                    state.batch?.let { batch ->
+                        val failure = batch.failures[moment.id]
+                        if (moment.id in batch.completed) {
+                            Text(stringResource(R.string.phoneAiReview_batchItemDone), color = ConcatColors.fgMuted)
+                        } else if (failure != null) {
+                            Text(failure, color = ConcatColors.warn)
+                            TextButton(onClick = { startWork { model.resumeBatch(null, moment.id) } },
+                                enabled = !state.running && !queueRunning && !saving) {
+                                Text(stringResource(R.string.phoneAiReview_retryMoment))
+                            }
+                        }
                     }
                 }
             }
@@ -462,54 +484,100 @@ private fun ReviewTrimDialog(source: AutoClipSource, moment: MomentCandidate, sa
 
 /** Playback never imports or mutates a native project. VideoView provides a raw source preview;
  * native project creation still uses the frame-exact engine. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReviewPlaybackDialog(file: File, source: AutoClipSource, moment: MomentCandidate, trim: MomentTrim?,
     seek: Double?, close: () -> Unit) {
     val bounds = remember(source, moment.id, trim) { runCatching { reviewPlaybackBounds(source, moment, trim) }.getOrNull() }
+    val fps = rememberOutputFps(file, 0)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
     var player by remember { mutableStateOf<VideoView?>(null) }
-    var ready by remember { mutableStateOf(false) }
+    var mediaPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var playing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf(false) }
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var seeking by remember { mutableStateOf(false) }
+    var dragging by remember { mutableStateOf(false) }
+    var position by remember { mutableIntStateOf(bounds?.first ?: 0) }
+
+    fun moveTo(target: Int) {
+        val (from, to) = bounds ?: return
+        val media = mediaPlayer ?: return
+        player?.pause()
+        position = target.coerceIn(from, to - 1)
+        seeking = true
+        media.seekTo(position.toLong(), MediaPlayer.SEEK_CLOSEST)
+    }
+
     DisposableEffect(lifecycle, player) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) { player?.pause(); playing = false }
+            if (event == Lifecycle.Event.ON_PAUSE) { playing = false; player?.pause() }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(player, playing, bounds) {
+    LaunchedEffect(player, playing, bounds, seeking, dragging) {
         val video = player ?: return@LaunchedEffect
         val (from, to) = bounds ?: return@LaunchedEffect
-        while (playing) {
-            if (video.currentPosition >= to) video.seekTo(from)
-            delay(40)
+        if (!playing || seeking || dragging) return@LaunchedEffect
+        while (true) {
+            val current = video.currentPosition
+            if (current >= to) { moveTo(from); break }
+            position = current.coerceAtLeast(from)
+            delay(16)
         }
     }
-    AlertDialog(onDismissRequest = close, title = { Text("Source preview · ${moment.title.take(35)}") }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (bounds != null && !error) AndroidView(factory = { context -> VideoView(context).apply {
-                player = this
-                setOnPreparedListener {
-                    val seekAt = seek?.let { (1000 * (source.offset + it)).toInt().coerceIn(bounds.first, bounds.second - 1) } ?: bounds.first
-                    seekTo(seekAt); ready = true
-                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) { start(); playing = true }
-                }
-                setOnCompletionListener { seekTo(bounds.first); if (playing) start() }
-                setOnErrorListener { _, _, _ -> error = true; playing = false; true }
-                setVideoPath(file.absolutePath)
-            } }, modifier = Modifier.fillMaxWidth().height(245.dp), onReset = null,
-                onRelease = { view -> view.stopPlayback(); if (player === view) player = null }, update = {})
-            if (bounds == null || error) Text(stringResource(R.string.phoneAiReview_previewError), color = ConcatColors.warn)
-            else {
-                Text(stringResource(R.string.phoneAiReview_previewExplain), color = ConcatColors.fgMuted)
-                Row {
-                    TextButton(enabled = ready, onClick = {
-                        if (playing) { player?.pause(); playing = false } else { player?.start(); playing = true }
+    AlertDialog(onDismissRequest = close, title = { Text(moment.title.take(35).ifBlank { stringResource(R.string.phoneAiReview_play) }) }, text = {
+        Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (bounds != null && !error) {
+                AndroidView(factory = { context -> VideoView(context).apply {
+                    player = this
+                    setOnPreparedListener { media ->
+                        mediaPlayer = media
+                        media.setOnSeekCompleteListener {
+                            seeking = false
+                            if (playing && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) start()
+                        }
+                        playing = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                        val initial = seek?.let { ((source.offset + it) * 1000).roundToInt() } ?: bounds.first
+                        moveTo(initial)
+                    }
+                    setOnCompletionListener { moveTo(bounds.first) }
+                    setOnErrorListener { _, _, _ -> error = true; playing = false; true }
+                    setVideoPath(file.absolutePath)
+                } }, modifier = Modifier.fillMaxWidth().height(224.dp), onReset = null,
+                    onRelease = { view ->
+                        view.stopPlayback()
+                        if (player === view) { player = null; mediaPlayer = null }
+                    }, update = {})
+                val (from, to) = bounds
+                if (to - from > 1) Slider(
+                    value = (position - from).toFloat().coerceIn(0f, (to - from - 1).toFloat()),
+                    onValueChange = {
+                        if (!dragging) { dragging = true; playing = false; player?.pause() }
+                        position = from + it.roundToInt()
+                    },
+                    onValueChangeFinished = { dragging = false; moveTo(position) },
+                    valueRange = 0f..(to - from - 1).toFloat(),
+                    enabled = mediaPlayer != null,
+                )
+                Text("${timecode(position / 1000.0, fps ?: 30.0)} / ${timecode(to / 1000.0, fps ?: 30.0)}", color = ConcatColors.fgMuted)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(enabled = mediaPlayer != null && !dragging, onClick = {
+                        playing = !playing
+                        if (!playing) player?.pause() else if (!seeking) player?.start()
                     }) { Text(stringResource(if (playing) R.string.phoneAiReview_pause else R.string.phoneAiReview_play)) }
-                    TextButton(enabled = ready, onClick = { player?.seekTo(bounds.first) }) { Text(stringResource(R.string.phoneAiReview_replay)) }
+                    TextButton(enabled = mediaPlayer != null, onClick = { moveTo(from) }) { Text(stringResource(R.string.phoneAiReview_replay)) }
+                    if (fps != null && fps > 0) {
+                        val frameMs = 1000 / fps
+                        for (step in listOf(-1, 1)) TextButton(enabled = mediaPlayer != null && !seeking && !dragging, onClick = {
+                            playing = false
+                            val frame = (position / frameMs).roundToInt()
+                            moveTo(((frame + step) * frameMs).roundToInt())
+                        }) { Text(stringResource(if (step < 0) R.string.phoneAiReview_frameBack else R.string.phoneAiReview_frameForward)) }
+                    }
                 }
-            }
+            } else Text(stringResource(R.string.phoneAiReview_previewError), color = ConcatColors.warn)
         }
     }, confirmButton = { TextButton(onClick = close) { Text(stringResource(R.string.phoneAiReview_close)) } })
 }
